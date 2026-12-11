@@ -69,7 +69,7 @@ def _parse_origins(raw: str | None) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Settings:
-    """Runtime settings supporting local dev mode and GCP+AWS cloud mode."""
+    """Runtime settings supporting local dev mode and AWS+GCP cloud mode."""
 
     mode: str = field(
         default_factory=lambda: os.getenv("CLOUDFRAME_MODE", "local").strip().lower()
@@ -88,22 +88,22 @@ class Settings:
             os.getenv("CLOUDFRAME_DB_PATH", str(BASE_DIR / "data" / "cloudframe.db"))
         )
     )
-    gcp_project_id: str = field(
-        default_factory=lambda: os.getenv("GCP_PROJECT_ID", "").strip()
-    )
-    gcp_secret_name: str = field(
-        default_factory=lambda: os.getenv("GCP_SECRET_NAME", "").strip()
-    )
-    firestore_collection: str = field(
-        default_factory=lambda: os.getenv("FIRESTORE_COLLECTION", "photos").strip()
-    )
     aws_region: str = field(
         default_factory=lambda: os.getenv("AWS_REGION", "eu-central-1").strip()
     )
     aws_s3_bucket: str = field(
         default_factory=lambda: os.getenv("AWS_S3_BUCKET", "").strip()
     )
-    # Local fallback env vars used only when GCP_SECRET_NAME is unset.
+    aws_secret_arn: str = field(
+        default_factory=lambda: os.getenv("CLOUDFRAME_SECRET_ARN", "").strip()
+    )
+    gcp_project_id: str = field(
+        default_factory=lambda: os.getenv("GCP_PROJECT_ID", "").strip()
+    )
+    firestore_collection: str = field(
+        default_factory=lambda: os.getenv("FIRESTORE_COLLECTION", "photos").strip()
+    )
+    # Local fallback env vars used only when CLOUDFRAME_SECRET_ARN is unset.
     entra_tenant_id: str = field(
         default_factory=lambda: os.getenv("ENTRA_TENANT_ID", "").strip()
     )
@@ -113,14 +113,8 @@ class Settings:
     entra_api_audience: str = field(
         default_factory=lambda: os.getenv("ENTRA_API_AUDIENCE", "").strip()
     )
-    aws_access_key_id: str = field(
-        default_factory=lambda: os.getenv("AWS_ACCESS_KEY_ID", "").strip()
-    )
-    aws_secret_access_key: str = field(
-        default_factory=lambda: os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
-    )
-    webhook_secret: str = field(
-        default_factory=lambda: os.getenv("CLOUDFRAME_WEBHOOK_SECRET", "").strip()
+    gcp_service_account_json: str = field(
+        default_factory=lambda: os.getenv("GCP_SERVICE_ACCOUNT_JSON", "").strip()
     )
     max_file_size_bytes: int = 10 * 1024 * 1024  # 10 MB
     thumbnail_max_px: int = 480

@@ -10,11 +10,59 @@ data "aws_iam_policy_document" "lambda_assume_role" {
   }
 }
 
+resource "aws_cloudwatch_log_group" "api" {
+  name              = "/aws/lambda/${var.project_name}-${var.environment}-api"
+  retention_in_days = 7
+}
+
 resource "aws_cloudwatch_log_group" "thumbnailer" {
   name              = "/aws/lambda/${var.project_name}-${var.environment}-thumbnailer"
   retention_in_days = 7
 }
 
+# --- API Lambda IAM ---
+resource "aws_iam_role" "api" {
+  name               = "${var.project_name}-${var.environment}-api-role"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume_role.json
+}
+
+data "aws_iam_policy_document" "api_policy" {
+  statement {
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = ["${aws_cloudwatch_log_group.api.arn}:*"]
+  }
+
+  statement {
+    effect = "Allow"
+    actions = [
+      "s3:PutObject",
+      "s3:GetObject",
+      "s3:DeleteObject",
+    ]
+    resources = [
+      "${aws_s3_bucket.media.arn}/originals/*",
+      "${aws_s3_bucket.media.arn}/thumbnails/*",
+    ]
+  }
+
+  statement {
+    effect    = "Allow"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.runtime.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "api" {
+  name   = "${var.project_name}-${var.environment}-api-policy"
+  role   = aws_iam_role.api.id
+  policy = data.aws_iam_policy_document.api_policy.json
+}
+
+# --- S3-Triggered Thumbnailer Lambda IAM ---
 resource "aws_iam_role" "thumbnailer" {
   name               = "${var.project_name}-${var.environment}-thumbnailer-role"
   assume_role_policy = data.aws_iam_policy_document.lambda_assume_role.json
@@ -48,7 +96,7 @@ data "aws_iam_policy_document" "thumbnailer_policy" {
   statement {
     effect    = "Allow"
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.webhook.arn]
+    resources = [aws_secretsmanager_secret.runtime.arn]
   }
 }
 
@@ -56,35 +104,4 @@ resource "aws_iam_role_policy" "thumbnailer" {
   name   = "${var.project_name}-${var.environment}-thumbnailer-policy"
   role   = aws_iam_role.thumbnailer.id
   policy = data.aws_iam_policy_document.thumbnailer_policy.json
-}
-
-# Scoped cross-cloud IAM identity used by GCP Cloud Run (stored inside GCP Secret Manager)
-# solely to generate presigned S3 URLs and delete objects in this bucket.
-resource "aws_iam_user" "gcp_s3_signer" {
-  name = "${var.project_name}-${var.environment}-gcp-s3-signer"
-}
-
-data "aws_iam_policy_document" "gcp_s3_signer_policy" {
-  statement {
-    effect = "Allow"
-    actions = [
-      "s3:PutObject",
-      "s3:GetObject",
-      "s3:DeleteObject",
-    ]
-    resources = [
-      "${aws_s3_bucket.media.arn}/originals/*",
-      "${aws_s3_bucket.media.arn}/thumbnails/*",
-    ]
-  }
-}
-
-resource "aws_iam_user_policy" "gcp_s3_signer" {
-  name   = "${var.project_name}-${var.environment}-gcp-s3-signer-policy"
-  user   = aws_iam_user.gcp_s3_signer.name
-  policy = data.aws_iam_policy_document.gcp_s3_signer_policy.json
-}
-
-resource "aws_iam_access_key" "gcp_s3_signer" {
-  user = aws_iam_user.gcp_s3_signer.name
 }

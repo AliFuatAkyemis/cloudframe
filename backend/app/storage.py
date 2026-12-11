@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .secrets import SecretManagerProvider
-
 
 class LocalPhotoStorage:
     """Stores original photos and generated thumbnails under local directories."""
@@ -65,30 +63,23 @@ class LocalPhotoStorage:
 
 
 class S3PhotoStorage:
-    """Generates short-lived AWS S3 presigned URLs from GCP Cloud Run."""
+    """Generates short-lived AWS S3 presigned URLs using Lambda's IAM execution role."""
 
     def __init__(
         self,
         bucket_name: str,
         region_name: str,
-        secret_provider: SecretManagerProvider,
         client: Any | None = None,
     ) -> None:
         self.bucket_name = bucket_name
         self.region_name = region_name
-        self.secret_provider = secret_provider
         self._client = client
 
     def _get_client(self) -> Any:
         if self._client is None:
             import boto3  # Lazy import so local mode needs no boto3.
 
-            secrets = self.secret_provider.get_secrets()
-            kwargs: dict[str, Any] = {"region_name": self.region_name}
-            if secrets.aws_access_key_id and secrets.aws_secret_access_key:
-                kwargs["aws_access_key_id"] = secrets.aws_access_key_id
-                kwargs["aws_secret_access_key"] = secrets.aws_secret_access_key
-            self._client = boto3.client("s3", **kwargs)
+            self._client = boto3.client("s3", region_name=self.region_name)
         return self._client
 
     def ensure_directories(self) -> None:

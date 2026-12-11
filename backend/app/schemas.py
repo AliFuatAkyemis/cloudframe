@@ -58,17 +58,3 @@ class PresignUploadResponse(BaseModel):
     upload_url: str
     upload_headers: dict[str, str]
     expires_in: int
-
-
-class PhotoProcessedWebhook(BaseModel):
-    """Signed internal callback payload sent by AWS Lambda after S3 processing."""
-
-    photo_id: str = Field(..., min_length=1)
-    status: str = Field(..., pattern="^(READY|REJECTED)$")
-    thumbnail_key: str | None = None
-    width: int | None = None
-    height: int | None = None
-    sha256: str | None = None
-    size_bytes: int | None = None
-    error_reason: str | None = None
-    processed_at: str | None = None

@@ -278,7 +278,7 @@ export function App() {
             <span className="summary-value">{total}</span>
             <span className="summary-stack-tag">
               {mode === 'cloud'
-                ? 'GCP Cloud Run + Firestore · AWS S3 + Lambda'
+                ? 'AWS API Gateway + Lambda + S3 · GCP Firestore + Firebase Hosting'
                 : 'Local SQLite + Pillow'}
             </span>
           </div>

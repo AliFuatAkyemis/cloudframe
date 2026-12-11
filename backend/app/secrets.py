@@ -1,4 +1,4 @@
-"""GCP Secret Manager provider for Entra ID, AWS S3 signer keys, and webhook secret."""
+"""AWS Secrets Manager provider for Entra ID and GCP Firestore credentials."""
 
 from __future__ import annotations
 
@@ -10,27 +10,28 @@ from typing import Any
 
 @dataclass(frozen=True)
 class RuntimeSecrets:
-    """Runtime secret bundle fetched from GCP Secret Manager."""
+    """Runtime secret bundle stored in AWS Secrets Manager."""
 
     entra_tenant_id: str = ""
     entra_client_id: str = ""
     entra_api_audience: str = ""
-    aws_access_key_id: str = ""
-    aws_secret_access_key: str = ""
-    webhook_secret: str = ""
+    gcp_project_id: str = ""
+    gcp_service_account_json: str = ""
 
 
-class SecretManagerProvider:
-    """Loads and caches secrets from GCP Secret Manager with local env fallback."""
+class AWSSecretsProvider:
+    """Loads and caches runtime secrets from AWS Secrets Manager with env fallback."""
 
     def __init__(
         self,
-        secret_name: str,
+        secret_arn: str,
+        region_name: str,
         fallback: RuntimeSecrets | None = None,
         cache_ttl_seconds: int = 300,
         client: Any | None = None,
     ) -> None:
-        self.secret_name = secret_name
+        self.secret_arn = secret_arn
+        self.region_name = region_name
         self.fallback = fallback or RuntimeSecrets()
         self.cache_ttl_seconds = cache_ttl_seconds
         self._client = client
@@ -39,29 +40,32 @@ class SecretManagerProvider:
 
     def _get_client(self) -> Any:
         if self._client is None:
-            from google.cloud import secretmanager  # Lazy import for local mode.
+            import boto3  # Lazy import so local mode needs no boto3.
 
-            self._client = secretmanager.SecretManagerServiceClient()
+            self._client = boto3.client("secretsmanager", region_name=self.region_name)
         return self._client
 
     def get_secrets(self) -> RuntimeSecrets:
-        """Return cached RuntimeSecrets or fetch the latest version from Secret Manager."""
+        """Return cached RuntimeSecrets or fetch from AWS Secrets Manager."""
         now = time.monotonic()
         if self._cached is not None and now < self._expires_at:
             return self._cached
 
-        if self.secret_name:
-            response = self._get_client().access_secret_version(
-                request={"name": self.secret_name}
-            )
-            payload = json.loads(response.payload.data.decode("utf-8"))
+        if self.secret_arn:
+            response = self._get_client().get_secret_value(SecretId=self.secret_arn)
+            payload = json.loads(response.get("SecretString") or "{}")
+            sa_raw = payload.get("gcp_service_account_json", "")
+            if isinstance(sa_raw, dict):
+                sa_json = json.dumps(sa_raw)
+            else:
+                sa_json = str(sa_raw).strip()
+
             secrets = RuntimeSecrets(
                 entra_tenant_id=str(payload.get("entra_tenant_id", "")).strip(),
                 entra_client_id=str(payload.get("entra_client_id", "")).strip(),
                 entra_api_audience=str(payload.get("entra_api_audience", "")).strip(),
-                aws_access_key_id=str(payload.get("aws_access_key_id", "")).strip(),
-                aws_secret_access_key=str(payload.get("aws_secret_access_key", "")).strip(),
-                webhook_secret=str(payload.get("webhook_secret", "")).strip(),
+                gcp_project_id=str(payload.get("gcp_project_id", "")).strip(),
+                gcp_service_account_json=sa_json,
             )
         else:
             secrets = self.fallback

@@ -1,16 +1,16 @@
-"""Microsoft Entra ID JWT authentication and HMAC webhook verification."""
+"""Microsoft Entra ID JWT authentication supporting organizational and personal accounts."""
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import jwt
 from fastapi import Header, HTTPException, status
 
-from .secrets import SecretManagerProvider
+from .secrets import AWSSecretsProvider
+
+PERSONAL_MSA_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
 
 @dataclass(frozen=True)
@@ -29,30 +29,12 @@ LOCAL_DEV_USER = AuthenticatedUser(
 )
 
 
-def compute_webhook_signature(body: bytes, secret: str) -> str:
-    """Compute SHA-256 HMAC header value for AWS->GCP internal callbacks."""
-    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return f"sha256={digest}"
-
-
-def verify_webhook_signature(
-    body: bytes,
-    signature_header: str | None,
-    secret: str,
-) -> bool:
-    """Constant-time verification of X-CloudFrame-Signature header."""
-    if not signature_header or not secret:
-        return False
-    expected = compute_webhook_signature(body, secret)
-    return hmac.compare_digest(signature_header.strip(), expected)
-
-
 class EntraJWTVerifier:
     """Validates Microsoft Entra ID RS256 JWT tokens against tenant JWKS."""
 
     def __init__(
         self,
-        secret_provider: SecretManagerProvider,
+        secret_provider: AWSSecretsProvider,
         jwks_client_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self.secret_provider = secret_provider
@@ -61,40 +43,70 @@ class EntraJWTVerifier:
         )
         self._jwks_clients: dict[str, Any] = {}
 
-    def _get_jwks_client(self, tenant_id: str) -> Any:
-        if tenant_id not in self._jwks_clients:
-            jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
-            self._jwks_clients[tenant_id] = self._jwks_client_factory(jwks_url)
-        return self._jwks_clients[tenant_id]
+    def _get_jwks_client(self, authority_tenant: str) -> Any:
+        if authority_tenant not in self._jwks_clients:
+            jwks_url = (
+                f"https://login.microsoftonline.com/{authority_tenant}/discovery/v2.0/keys"
+            )
+            self._jwks_clients[authority_tenant] = self._jwks_client_factory(jwks_url)
+        return self._jwks_clients[authority_tenant]
 
     def verify_token(self, token: str) -> AuthenticatedUser:
         """Validate token signature, issuer, audience, and expiration."""
         secrets = self.secret_provider.get_secrets()
-        if not secrets.entra_tenant_id or not secrets.entra_client_id:
+        tenant_cfg = (secrets.entra_tenant_id or "").strip()
+        if not tenant_cfg or not secrets.entra_client_id:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Authentication is enabled but Entra ID configuration is missing.",
             )
 
-        valid_issuers = [
-            f"https://login.microsoftonline.com/{secrets.entra_tenant_id}/v2.0",
-            f"https://sts.windows.net/{secrets.entra_tenant_id}/",
-        ]
         valid_audiences = [secrets.entra_client_id, f"api://{secrets.entra_client_id}"]
         if secrets.entra_api_audience:
             valid_audiences.append(secrets.entra_api_audience)
 
+        normalized_tenant = tenant_cfg.lower()
+        is_multi_or_msa = normalized_tenant in {"common", "consumers", "organizations"}
+
         try:
-            jwks_client = self._get_jwks_client(secrets.entra_tenant_id)
+            jwks_client = self._get_jwks_client(tenant_cfg)
             signing_key = jwks_client.get_signing_key_from_jwt(token)
-            claims = jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=["RS256"],
-                audience=valid_audiences,
-                issuer=valid_issuers,
-                options={"require": ["exp", "iss", "aud"]},
-            )
+
+            if is_multi_or_msa:
+                claims = jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256"],
+                    audience=valid_audiences,
+                    options={"require": ["exp", "iss", "aud"]},
+                )
+                tid = str(claims.get("tid") or "").strip().lower()
+                iss = str(claims.get("iss") or "").strip()
+                if not tid:
+                    raise jwt.InvalidIssuerError("Token missing tid claim.")
+                if normalized_tenant == "consumers" and tid != PERSONAL_MSA_TENANT_ID:
+                    raise jwt.InvalidIssuerError("Token tenant is not personal MSA.")
+                if normalized_tenant == "organizations" and tid == PERSONAL_MSA_TENANT_ID:
+                    raise jwt.InvalidIssuerError("Personal MSA rejected for organizations.")
+                allowed_iss = {
+                    f"https://login.microsoftonline.com/{tid}/v2.0",
+                    f"https://sts.windows.net/{tid}/",
+                }
+                if iss not in allowed_iss:
+                    raise jwt.InvalidIssuerError("Issuer does not match token tenant.")
+            else:
+                valid_issuers = [
+                    f"https://login.microsoftonline.com/{tenant_cfg}/v2.0",
+                    f"https://sts.windows.net/{tenant_cfg}/",
+                ]
+                claims = jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256"],
+                    audience=valid_audiences,
+                    issuer=valid_issuers,
+                    options={"require": ["exp", "iss", "aud"]},
+                )
         except jwt.PyJWTError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,

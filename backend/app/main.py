@@ -11,7 +11,7 @@ from .auth import EntraJWTVerifier, build_auth_dependency
 from .config import Settings
 from .repository import FirestorePhotoRepository, SQLitePhotoRepository
 from .routes import create_router
-from .secrets import RuntimeSecrets, SecretManagerProvider
+from .secrets import AWSSecretsProvider, RuntimeSecrets
 from .service import PhotoService
 from .storage import LocalPhotoStorage, S3PhotoStorage
 
@@ -20,22 +20,22 @@ def create_app(
     settings: Settings | None = None,
     storage: LocalPhotoStorage | S3PhotoStorage | None = None,
     repository: SQLitePhotoRepository | FirestorePhotoRepository | None = None,
-    secret_provider: SecretManagerProvider | None = None,
+    secret_provider: AWSSecretsProvider | None = None,
     verifier: EntraJWTVerifier | None = None,
 ) -> FastAPI:
     """Create and configure the CloudFrame FastAPI application."""
     cfg = settings or Settings()
 
     if secret_provider is None:
-        secret_provider = SecretManagerProvider(
-            secret_name=cfg.gcp_secret_name,
+        secret_provider = AWSSecretsProvider(
+            secret_arn=cfg.aws_secret_arn,
+            region_name=cfg.aws_region,
             fallback=RuntimeSecrets(
                 entra_tenant_id=cfg.entra_tenant_id,
                 entra_client_id=cfg.entra_client_id,
                 entra_api_audience=cfg.entra_api_audience,
-                aws_access_key_id=cfg.aws_access_key_id,
-                aws_secret_access_key=cfg.aws_secret_access_key,
-                webhook_secret=cfg.webhook_secret,
+                gcp_project_id=cfg.gcp_project_id,
+                gcp_service_account_json=cfg.gcp_service_account_json,
             ),
         )
 
@@ -44,7 +44,6 @@ def create_app(
             storage = S3PhotoStorage(
                 bucket_name=cfg.aws_s3_bucket,
                 region_name=cfg.aws_region,
-                secret_provider=secret_provider,
             )
         else:
             storage = LocalPhotoStorage(storage_dir=cfg.storage_dir)
@@ -52,7 +51,7 @@ def create_app(
     if repository is None:
         if cfg.mode == "cloud":
             repository = FirestorePhotoRepository(
-                project_id=cfg.gcp_project_id,
+                secret_provider=secret_provider,
                 collection_name=cfg.firestore_collection,
             )
         else:
@@ -89,9 +88,7 @@ def create_app(
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
-    application.include_router(
-        create_router(service, cfg, secret_provider, get_current_user)
-    )
+    application.include_router(create_router(service, cfg, get_current_user))
     return application
 
 

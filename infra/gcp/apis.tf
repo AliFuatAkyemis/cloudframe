@@ -1,9 +1,6 @@
 locals {
   required_services = toset([
-    "run.googleapis.com",
-    "artifactregistry.googleapis.com",
     "firestore.googleapis.com",
-    "secretmanager.googleapis.com",
     "firebase.googleapis.com",
     "firebasehosting.googleapis.com",
     "iam.googleapis.com",

@@ -12,7 +12,11 @@ terraform {
     }
   }
 
-  backend "gcs" {}
+  # Remote state stored in the active AWS S3 bucket so GCP needs zero billing/GCS card.
+  backend "s3" {
+    use_lockfile = true
+    encrypt      = true
+  }
 }
 
 provider "google" {

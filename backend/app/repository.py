@@ -1,4 +1,4 @@
-"""SQLite (local) and Google Cloud Firestore (cloud) metadata repositories."""
+"""SQLite (local) and Google Cloud Firestore REST (cloud) metadata repositories."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .firestore_rest import FirestoreRestClient
+from .secrets import AWSSecretsProvider
 
 
 @dataclass(frozen=True)
@@ -174,62 +177,6 @@ class SQLitePhotoRepository:
             ).fetchone()
         return self._row_to_record(row) if row is not None else None
 
-    def update_processed(
-        self,
-        photo_id: str,
-        status: str,
-        thumbnail_key: str | None,
-        width: int | None,
-        height: int | None,
-        sha256: str | None,
-        size_bytes: int | None,
-        error_reason: str | None,
-        processed_at: str | None,
-    ) -> PhotoRecord | None:
-        """Update processing fields after thumbnail generation or rejection."""
-        with closing(self._connect()) as conn:
-            if size_bytes is not None:
-                conn.execute(
-                    """
-                    UPDATE photos
-                    SET status = ?, thumbnail_key = ?, width = ?, height = ?,
-                        sha256 = ?, size_bytes = ?, error_reason = ?, processed_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        status,
-                        thumbnail_key,
-                        width,
-                        height,
-                        sha256,
-                        size_bytes,
-                        error_reason,
-                        processed_at,
-                        photo_id,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE photos
-                    SET status = ?, thumbnail_key = ?, width = ?, height = ?,
-                        sha256 = ?, error_reason = ?, processed_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        status,
-                        thumbnail_key,
-                        width,
-                        height,
-                        sha256,
-                        error_reason,
-                        processed_at,
-                        photo_id,
-                    ),
-                )
-            conn.commit()
-        return self.get_by_id(photo_id)
-
     def delete(self, photo_id: str) -> None:
         """Remove a photo metadata row."""
         with closing(self._connect()) as conn:
@@ -238,35 +185,39 @@ class SQLitePhotoRepository:
 
 
 class FirestorePhotoRepository:
-    """Google Cloud Firestore persistence for CloudFrame photo metadata."""
+    """Cross-cloud Firestore persistence accessed from AWS Lambda via REST v1."""
 
     def __init__(
         self,
-        project_id: str,
+        secret_provider: AWSSecretsProvider,
         collection_name: str = "photos",
-        client: Any | None = None,
+        rest_client: FirestoreRestClient | None = None,
     ) -> None:
-        self.project_id = project_id
+        self.secret_provider = secret_provider
         self.collection_name = collection_name
-        self._client = client
+        self._rest_client = rest_client
 
-    def _get_client(self) -> Any:
-        if self._client is None:
-            from google.cloud import firestore  # Lazy import so local mode needs no GCP SDK.
-
-            self._client = firestore.Client(project=self.project_id or None)
-        return self._client
-
-    def _collection(self) -> Any:
-        return self._get_client().collection(self.collection_name)
+    def _get_client(self) -> FirestoreRestClient:
+        if self._rest_client is None:
+            secrets = self.secret_provider.get_secrets()
+            if not secrets.gcp_project_id or not secrets.gcp_service_account_json:
+                raise RuntimeError(
+                    "Missing gcp_project_id or gcp_service_account_json in AWS Secrets Manager."
+                )
+            self._rest_client = FirestoreRestClient(
+                project_id=secrets.gcp_project_id,
+                service_account_json=secrets.gcp_service_account_json,
+                collection_name=self.collection_name,
+            )
+        return self._rest_client
 
     def init_db(self) -> None:
         """No-op in cloud mode because Terraform provisions Firestore."""
 
     @staticmethod
-    def _dict_to_record(doc_id: str, data: dict[str, Any]) -> PhotoRecord:
+    def _dict_to_record(data: dict[str, Any]) -> PhotoRecord:
         return PhotoRecord(
-            id=str(data.get("id") or doc_id),
+            id=str(data.get("id", "")),
             owner_id=str(data.get("owner_id", "")),
             owner_email=str(data.get("owner_email", "")),
             title=str(data.get("title", "")),
@@ -287,7 +238,7 @@ class FirestorePhotoRepository:
         )
 
     def create(self, record: PhotoRecord) -> PhotoRecord:
-        """Create a photo document in Firestore keyed by photo ID."""
+        """Write a photo metadata document into Google Cloud Firestore."""
         doc = {
             "id": record.id,
             "owner_id": record.owner_id,
@@ -308,24 +259,15 @@ class FirestorePhotoRepository:
             "uploaded_at": record.uploaded_at,
             "processed_at": record.processed_at,
         }
-        self._collection().document(record.id).set(doc)
+        self._get_client().set_document(record.id, doc)
         return record
 
     def list_by_owner(
         self, owner_id: str, album: str | None = None
     ) -> list[PhotoRecord]:
-        """Query all photos for an owner and sort newest-first in memory."""
-        from google.cloud.firestore_v1.base_query import FieldFilter
-
-        snapshots = (
-            self._collection()
-            .where(filter=FieldFilter("owner_id", "==", owner_id))
-            .stream()
-        )
-        records = [
-            self._dict_to_record(snap.id, snap.to_dict() or {})
-            for snap in snapshots
-        ]
+        """Query Firestore documents owned by owner_id and sort newest first."""
+        raw_docs = self._get_client().query_by_owner(owner_id)
+        records = [self._dict_to_record(doc) for doc in raw_docs]
         if album and album != "All":
             records = [r for r in records if r.album == album]
         records.sort(key=lambda r: r.uploaded_at, reverse=True)
@@ -333,42 +275,9 @@ class FirestorePhotoRepository:
 
     def get_by_id(self, photo_id: str) -> PhotoRecord | None:
         """Fetch a single Firestore document by photo ID."""
-        snap = self._collection().document(photo_id).get()
-        if not snap.exists:
-            return None
-        return self._dict_to_record(snap.id, snap.to_dict() or {})
-
-    def update_processed(
-        self,
-        photo_id: str,
-        status: str,
-        thumbnail_key: str | None,
-        width: int | None,
-        height: int | None,
-        sha256: str | None,
-        size_bytes: int | None,
-        error_reason: str | None,
-        processed_at: str | None,
-    ) -> PhotoRecord | None:
-        """Update processing state on a Firestore photo document."""
-        doc_ref = self._collection().document(photo_id)
-        snap = doc_ref.get()
-        if not snap.exists:
-            return None
-        updates: dict[str, Any] = {
-            "status": status,
-            "thumbnail_key": thumbnail_key,
-            "width": width,
-            "height": height,
-            "sha256": sha256,
-            "error_reason": error_reason,
-            "processed_at": processed_at,
-        }
-        if size_bytes is not None:
-            updates["size_bytes"] = size_bytes
-        doc_ref.update(updates)
-        return self.get_by_id(photo_id)
+        doc = self._get_client().get_document(photo_id)
+        return self._dict_to_record(doc) if doc is not None else None
 
     def delete(self, photo_id: str) -> None:
         """Delete a photo document from Firestore."""
-        self._collection().document(photo_id).delete()
+        self._get_client().delete_document(photo_id)

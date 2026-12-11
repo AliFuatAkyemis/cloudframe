@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import os
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from app.firestore_rest import FirestoreRestClient
 from app.imaging import InvalidImageError, validate_and_process_image
+from app.secrets import AWSSecretsProvider, RuntimeSecrets
 
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 THUMBNAIL_MAX_PX = 480
@@ -23,55 +21,46 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _compute_signature(body: bytes, secret: str) -> str:
-    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return f"sha256={digest}"
-
-
-def _default_http_post(url: str, body: bytes, headers: dict[str, str]) -> int:
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return int(resp.status)
-
-
-def _fetch_webhook_secret(secret_arn: str, secrets_client: Any) -> str:
-    if not secret_arn:
-        return os.getenv("CLOUDFRAME_WEBHOOK_SECRET", "").strip()
-    resp = secrets_client.get_secret_value(SecretId=secret_arn)
-    raw = resp.get("SecretString") or "{}"
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict) and "webhook_secret" in parsed:
-            return str(parsed["webhook_secret"]).strip()
-    except json.JSONDecodeError:
-        pass
-    return raw.strip()
-
-
 def process_s3_event(
     event: dict[str, Any],
     s3_client: Any | None = None,
     secrets_client: Any | None = None,
-    http_poster: Callable[[str, bytes, dict[str, str]], int] | None = None,
-    callback_url: str | None = None,
+    firestore_client: FirestoreRestClient | None = None,
     secret_arn: str | None = None,
     region_name: str | None = None,
+    collection_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Generate a JPEG thumbnail in S3 and send a signed callback to GCP Cloud Run."""
+    """Validate S3 image, generate JPEG thumbnail in S3, and update GCP Firestore."""
     region = region_name or os.getenv("AWS_REGION", "eu-central-1")
-    target_url = (callback_url or os.getenv("CLOUDFRAME_CALLBACK_URL", "")).strip()
-    arn = (secret_arn or os.getenv("CLOUDFRAME_WEBHOOK_SECRET_ARN", "")).strip()
-    poster = http_poster or _default_http_post
+    arn = (secret_arn if secret_arn is not None else os.getenv("CLOUDFRAME_SECRET_ARN", "")).strip()
+    collection = collection_name or os.getenv("FIRESTORE_COLLECTION", "photos").strip()
 
-    if s3_client is None or (arn and secrets_client is None):
+    if s3_client is None:
         import boto3
 
-        if s3_client is None:
-            s3_client = boto3.client("s3", region_name=region)
-        if arn and secrets_client is None:
-            secrets_client = boto3.client("secretsmanager", region_name=region)
+        s3_client = boto3.client("s3", region_name=region)
 
-    webhook_secret = _fetch_webhook_secret(arn, secrets_client)
+    if firestore_client is None:
+        provider = AWSSecretsProvider(
+            secret_arn=arn,
+            region_name=region,
+            fallback=RuntimeSecrets(
+                gcp_project_id=os.getenv("GCP_PROJECT_ID", "").strip(),
+                gcp_service_account_json=os.getenv("GCP_SERVICE_ACCOUNT_JSON", "").strip(),
+            ),
+            client=secrets_client,
+        )
+        secrets = provider.get_secrets()
+        if not secrets.gcp_project_id or not secrets.gcp_service_account_json:
+            raise RuntimeError(
+                "Missing gcp_project_id or gcp_service_account_json in AWS Secrets Manager."
+            )
+        firestore_client = FirestoreRestClient(
+            project_id=secrets.gcp_project_id,
+            service_account_json=secrets.gcp_service_account_json,
+            collection_name=collection,
+        )
+
     results: list[dict[str, Any]] = []
 
     for record in event.get("Records", []):
@@ -87,11 +76,10 @@ def process_s3_event(
         ext = file_path.suffix.lower()
         processed_at = _utc_now_iso()
 
-        callback_payload: dict[str, Any]
+        updates: dict[str, Any]
         if ext not in SUPPORTED_EXTENSIONS:
             s3_client.delete_object(Bucket=bucket, Key=key)
-            callback_payload = {
-                "photo_id": photo_id,
+            updates = {
                 "status": "REJECTED",
                 "error_reason": "Unsupported file extension",
                 "processed_at": processed_at,
@@ -102,15 +90,13 @@ def process_s3_event(
 
             if len(raw_bytes) == 0 or len(raw_bytes) > MAX_FILE_SIZE_BYTES:
                 s3_client.delete_object(Bucket=bucket, Key=key)
-                reason = (
-                    "Empty file"
-                    if len(raw_bytes) == 0
-                    else "File exceeds 10 MB limit"
-                )
-                callback_payload = {
-                    "photo_id": photo_id,
+                updates = {
                     "status": "REJECTED",
-                    "error_reason": reason,
+                    "error_reason": (
+                        "Empty file"
+                        if len(raw_bytes) == 0
+                        else "File exceeds 10 MB limit"
+                    ),
                     "processed_at": processed_at,
                 }
             else:
@@ -120,8 +106,7 @@ def process_s3_event(
                     )
                 except InvalidImageError as exc:
                     s3_client.delete_object(Bucket=bucket, Key=key)
-                    callback_payload = {
-                        "photo_id": photo_id,
+                    updates = {
                         "status": "REJECTED",
                         "error_reason": str(exc),
                         "processed_at": processed_at,
@@ -134,26 +119,19 @@ def process_s3_event(
                         Body=processed.thumbnail_bytes,
                         ContentType="image/jpeg",
                     )
-                    callback_payload = {
-                        "photo_id": photo_id,
+                    updates = {
                         "status": "READY",
                         "thumbnail_key": thumb_key,
                         "width": processed.width,
                         "height": processed.height,
                         "sha256": processed.sha256,
                         "size_bytes": len(raw_bytes),
+                        "error_reason": None,
                         "processed_at": processed_at,
                     }
 
-        if target_url:
-            body_bytes = json.dumps(callback_payload).encode("utf-8")
-            headers = {
-                "Content-Type": "application/json",
-                "X-CloudFrame-Signature": _compute_signature(body_bytes, webhook_secret),
-            }
-            poster(target_url, body_bytes, headers)
-
-        results.append(callback_payload)
+        firestore_client.patch_document(photo_id, updates)
+        results.append({"photo_id": photo_id, **updates})
 
     return results
 

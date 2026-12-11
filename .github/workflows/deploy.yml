@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   app-checks:
-    name: Backend Tests & Frontend Check
+    name: Backend Tests & Frontend Build Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -45,14 +45,65 @@ jobs:
           npm ci
           npm run build
 
-  deploy-aws:
-    name: Deploy AWS Storage, Secrets & Lambda
+  deploy-gcp:
+    name: Deploy Google Cloud Firestore & Firebase Hosting Site
     needs: app-checks
     runs-on: ubuntu-latest
     outputs:
-      media_bucket_name: ${{ steps.tf_out.outputs.media_bucket_name }}
-      aws_access_key_id: ${{ steps.tf_out.outputs.aws_access_key_id }}
-      aws_secret_access_key: ${{ steps.tf_out.outputs.aws_secret_access_key }}
+      firebase_site_id: ${{ steps.tf_out.outputs.firebase_site_id }}
+      firebase_hosting_url: ${{ steps.tf_out.outputs.firebase_hosting_url }}
+      firestore_sa_key_b64: ${{ steps.tf_out.outputs.firestore_sa_key_b64 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud via OIDC
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Configure AWS Credentials via OIDC (Terraform Remote State)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-central-1' }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Terraform Apply (GCP)
+        working-directory: infra/gcp
+        env:
+          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_gcp_region: ${{ vars.GCP_REGION || 'europe-west3' }}
+          TF_VAR_firestore_location: ${{ vars.FIRESTORE_LOCATION || 'eur3' }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.AWS_TFSTATE_BUCKET }}" \
+            -backend-config="key=cloudframe-gcp.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
+          terraform apply -auto-approve
+
+      - name: Read GCP Terraform Outputs
+        id: tf_out
+        working-directory: infra/gcp
+        run: |
+          SA_KEY_B64=$(terraform output -raw firestore_sa_key_b64)
+          echo "::add-mask::$SA_KEY_B64"
+          echo "firebase_site_id=$(terraform output -raw firebase_site_id)" >> "$GITHUB_OUTPUT"
+          echo "firebase_hosting_url=$(terraform output -raw firebase_hosting_url)" >> "$GITHUB_OUTPUT"
+          echo "firestore_sa_key_b64=$SA_KEY_B64" >> "$GITHUB_OUTPUT"
+
+  deploy-aws:
+    name: Deploy AWS API Gateway, Lambdas, S3 & Secrets Manager
+    needs: deploy-gcp
+    runs-on: ubuntu-latest
+    outputs:
+      api_base_url: ${{ steps.tf_out.outputs.api_base_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,7 +113,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Package AWS Lambda ZIP
+      - name: Package AWS Lambda ZIPs
         run: ./scripts/package_lambda.sh
 
       - name: Setup Terraform
@@ -81,8 +132,12 @@ jobs:
         working-directory: infra/aws
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
-          TF_VAR_cors_allowed_origins: '["http://localhost:5173","https://${{ secrets.GCP_PROJECT_ID }}.web.app","https://${{ secrets.GCP_PROJECT_ID }}.firebaseapp.com"]'
-          TF_VAR_webhook_secret: ${{ secrets.CLOUDFRAME_WEBHOOK_SECRET }}
+          TF_VAR_cors_allowed_origins: '["http://localhost:5173","${{ needs.deploy-gcp.outputs.firebase_hosting_url }}","https://${{ needs.deploy-gcp.outputs.firebase_site_id }}.firebaseapp.com"]'
+          TF_VAR_entra_tenant_id: ${{ secrets.ENTRA_TENANT_ID }}
+          TF_VAR_entra_client_id: ${{ secrets.ENTRA_CLIENT_ID }}
+          TF_VAR_entra_api_audience: ${{ secrets.ENTRA_API_AUDIENCE || '' }}
+          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_gcp_service_account_json_b64: ${{ needs.deploy-gcp.outputs.firestore_sa_key_b64 }}
           TF_VAR_budget_alert_email: ${{ secrets.BUDGET_ALERT_EMAIL || '' }}
         run: |
           terraform init \
@@ -95,150 +150,11 @@ jobs:
         id: tf_out
         working-directory: infra/aws
         run: |
-          BUCKET=$(terraform output -raw media_bucket_name)
-          KEY_ID=$(terraform output -raw gcp_s3_signer_access_key_id)
-          SECRET_KEY=$(terraform output -raw gcp_s3_signer_secret_access_key)
-          echo "::add-mask::$KEY_ID"
-          echo "::add-mask::$SECRET_KEY"
-          echo "media_bucket_name=$BUCKET" >> "$GITHUB_OUTPUT"
-          echo "aws_access_key_id=$KEY_ID" >> "$GITHUB_OUTPUT"
-          echo "aws_secret_access_key=$SECRET_KEY" >> "$GITHUB_OUTPUT"
-
-  deploy-gcp:
-    name: Build Container & Deploy GCP Backend + Hosting Infra
-    needs: deploy-aws
-    runs-on: ubuntu-latest
-    outputs:
-      api_base_url: ${{ steps.tf_out.outputs.api_base_url }}
-      callback_url: ${{ steps.tf_out.outputs.callback_url }}
-      firebase_hosting_url: ${{ steps.tf_out.outputs.firebase_hosting_url }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Authenticate to Google Cloud via OIDC
-        id: auth
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.10.5"
-          terraform_wrapper: false
-
-      - name: Ensure GCP APIs & Artifact Registry Exist
-        working-directory: infra/gcp
-        env:
-          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
-          TF_VAR_gcp_region: ${{ vars.GCP_REGION || 'europe-west3' }}
-          TF_VAR_firestore_location: ${{ vars.FIRESTORE_LOCATION || 'eur3' }}
-          TF_VAR_container_image: "${{ vars.GCP_REGION || 'europe-west3' }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/cloudframe-prod/cloudframe-api:${{ github.sha }}"
-          TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
-          TF_VAR_aws_s3_bucket: ${{ needs.deploy-aws.outputs.media_bucket_name }}
-          TF_VAR_entra_tenant_id: ${{ secrets.ENTRA_TENANT_ID }}
-          TF_VAR_entra_client_id: ${{ secrets.ENTRA_CLIENT_ID }}
-          TF_VAR_entra_api_audience: ${{ secrets.ENTRA_API_AUDIENCE || '' }}
-          TF_VAR_aws_access_key_id: ${{ needs.deploy-aws.outputs.aws_access_key_id }}
-          TF_VAR_aws_secret_access_key: ${{ needs.deploy-aws.outputs.aws_secret_access_key }}
-          TF_VAR_webhook_secret: ${{ secrets.CLOUDFRAME_WEBHOOK_SECRET }}
-        run: |
-          terraform init \
-            -backend-config="bucket=${{ secrets.GCP_TFSTATE_BUCKET }}" \
-            -backend-config="prefix=cloudframe-gcp"
-          terraform apply -auto-approve \
-            -target=google_project_service.enabled \
-            -target=google_artifact_registry_repository.backend
-
-      - name: Build and Push Cloud Run Container Image
-        env:
-          GCP_REGION: ${{ vars.GCP_REGION || 'europe-west3' }}
-          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-        run: |
-          IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/cloudframe-prod/cloudframe-api:${{ github.sha }}"
-          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
-          docker build -t "$IMAGE" ./backend
-          docker push "$IMAGE"
-
-      - name: Terraform Apply Full GCP Stack
-        working-directory: infra/gcp
-        env:
-          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
-          TF_VAR_gcp_region: ${{ vars.GCP_REGION || 'europe-west3' }}
-          TF_VAR_firestore_location: ${{ vars.FIRESTORE_LOCATION || 'eur3' }}
-          TF_VAR_container_image: "${{ vars.GCP_REGION || 'europe-west3' }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/cloudframe-prod/cloudframe-api:${{ github.sha }}"
-          TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
-          TF_VAR_aws_s3_bucket: ${{ needs.deploy-aws.outputs.media_bucket_name }}
-          TF_VAR_entra_tenant_id: ${{ secrets.ENTRA_TENANT_ID }}
-          TF_VAR_entra_client_id: ${{ secrets.ENTRA_CLIENT_ID }}
-          TF_VAR_entra_api_audience: ${{ secrets.ENTRA_API_AUDIENCE || '' }}
-          TF_VAR_aws_access_key_id: ${{ needs.deploy-aws.outputs.aws_access_key_id }}
-          TF_VAR_aws_secret_access_key: ${{ needs.deploy-aws.outputs.aws_secret_access_key }}
-          TF_VAR_webhook_secret: ${{ secrets.CLOUDFRAME_WEBHOOK_SECRET }}
-          TF_VAR_enable_budget_alert: ${{ vars.GCP_ENABLE_BUDGET_ALERT || 'false' }}
-          TF_VAR_billing_account_id: ${{ secrets.GCP_BILLING_ACCOUNT_ID || '' }}
-        run: |
-          terraform apply -auto-approve
-
-      - name: Read GCP Terraform Outputs
-        id: tf_out
-        working-directory: infra/gcp
-        run: |
           echo "api_base_url=$(terraform output -raw api_base_url)" >> "$GITHUB_OUTPUT"
-          echo "callback_url=$(terraform output -raw callback_url)" >> "$GITHUB_OUTPUT"
-          echo "firebase_hosting_url=$(terraform output -raw firebase_hosting_url)" >> "$GITHUB_OUTPUT"
-
-  sync-aws-callback:
-    name: Wire Cloud Run Callback URL into AWS Lambda
-    needs: [deploy-aws, deploy-gcp]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Package AWS Lambda ZIP
-        run: ./scripts/package_lambda.sh
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.10.5"
-          terraform_wrapper: false
-
-      - name: Configure AWS Credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION || 'eu-central-1' }}
-
-      - name: Update AWS Lambda Callback URL via Terraform
-        working-directory: infra/aws
-        env:
-          TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
-          TF_VAR_cors_allowed_origins: '["http://localhost:5173","https://${{ secrets.GCP_PROJECT_ID }}.web.app","https://${{ secrets.GCP_PROJECT_ID }}.firebaseapp.com"]'
-          TF_VAR_callback_url: ${{ needs.deploy-gcp.outputs.callback_url }}
-          TF_VAR_webhook_secret: ${{ secrets.CLOUDFRAME_WEBHOOK_SECRET }}
-          TF_VAR_budget_alert_email: ${{ secrets.BUDGET_ALERT_EMAIL || '' }}
-        run: |
-          terraform init \
-            -backend-config="bucket=${{ secrets.AWS_TFSTATE_BUCKET }}" \
-            -backend-config="key=cloudframe-aws.tfstate" \
-            -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
-          terraform apply -auto-approve
 
   deploy-frontend:
     name: Build & Deploy Frontend to Firebase Hosting
-    needs: [deploy-gcp, sync-aws-callback]
+    needs: [deploy-gcp, deploy-aws]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -253,7 +169,7 @@ jobs:
 
       - name: Build Production Frontend
         env:
-          VITE_API_BASE_URL: ${{ needs.deploy-gcp.outputs.api_base_url }}
+          VITE_API_BASE_URL: ${{ needs.deploy-aws.outputs.api_base_url }}
           VITE_ENTRA_CLIENT_ID: ${{ secrets.ENTRA_CLIENT_ID }}
           VITE_ENTRA_TENANT_ID: ${{ secrets.ENTRA_TENANT_ID }}
           VITE_ENTRA_API_SCOPE: ${{ secrets.ENTRA_API_SCOPE || '' }}
@@ -262,6 +178,18 @@ jobs:
           cd frontend
           npm ci
           npm run build
+
+      - name: Configure Firebase Hosting Site Target
+        env:
+          FIREBASE_SITE_ID: ${{ needs.deploy-gcp.outputs.firebase_site_id }}
+        run: |
+          python3 -c '
+          import json, os, pathlib
+          p = pathlib.Path("frontend/firebase.json")
+          cfg = json.loads(p.read_text())
+          cfg["hosting"]["site"] = os.environ["FIREBASE_SITE_ID"]
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          '
 
       - name: Authenticate to Google Cloud via OIDC
         uses: google-github-actions/auth@v2
@@ -278,11 +206,11 @@ jobs:
 
   smoke-test:
     name: Multi-Cloud Smoke Test
-    needs: [deploy-gcp, deploy-frontend]
+    needs: [deploy-gcp, deploy-aws, deploy-frontend]
     runs-on: ubuntu-latest
     steps:
-      - name: Verify Cloud Run API Health & Firebase Hosting
+      - name: Verify AWS API Health & Firebase Hosting
         run: |
-          curl -fsSL "${{ needs.deploy-gcp.outputs.api_base_url }}/api/health"
+          curl -fsSL "${{ needs.deploy-aws.outputs.api_base_url }}/api/health"
           echo ""
           curl -fsSI "${{ needs.deploy-gcp.outputs.firebase_hosting_url }}" | head -n 5

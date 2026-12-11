@@ -1,4 +1,4 @@
-"""Automated test suite for CloudFrame (local Pillow/SQLite, Entra RS256 JWT, GCP Secret Manager, AWS S3 Lambda + HMAC callback)."""
+"""Automated test suite for CloudFrame (local Pillow/SQLite, Entra RS256 JWT, AWS Secrets Manager, Firestore REST & S3 Lambda)."""
 
 from __future__ import annotations
 
@@ -13,15 +13,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import jwt
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.auth import EntraJWTVerifier
+from app.auth import PERSONAL_MSA_TENANT_ID, EntraJWTVerifier
 from app.config import Settings
+from app.firestore_rest import FirestoreRestClient, encode_fields
 from app.main import create_app
-from app.repository import PhotoRecord
-from app.secrets import RuntimeSecrets, SecretManagerProvider
+from app.repository import FirestorePhotoRepository, PhotoRecord
+from app.secrets import AWSSecretsProvider, RuntimeSecrets
 from app.storage import S3PhotoStorage
 from processor.handler import process_s3_event
 
@@ -38,69 +40,91 @@ SAMPLE_PNG = make_image_bytes("PNG", 800, 600)
 SAMPLE_WEBP = make_image_bytes("WEBP", 300, 200)
 
 
-class FakeFirestoreRepo:
-    """In-memory stand-in for FirestorePhotoRepository."""
+class InMemoryFirestoreServer:
+    """Simulates Google OAuth2 token endpoint + Firestore v1 REST endpoints."""
 
-    def __init__(self) -> None:
-        self.docs: dict[str, PhotoRecord] = {}
+    def __init__(self, project_id: str, expected_sa_public_key) -> None:
+        self.project_id = project_id
+        self.expected_sa_public_key = expected_sa_public_key
+        self.docs: dict[str, dict] = {}
 
-    def init_db(self) -> None:
-        pass
-
-    def create(self, record: PhotoRecord) -> PhotoRecord:
-        self.docs[record.id] = record
-        return record
-
-    def list_by_owner(self, owner_id: str, album: str | None = None) -> list[PhotoRecord]:
-        items = [r for r in self.docs.values() if r.owner_id == owner_id]
-        if album and album != "All":
-            items = [r for r in items if r.album == album]
-        items.sort(key=lambda r: r.uploaded_at, reverse=True)
-        return items
-
-    def get_by_id(self, photo_id: str) -> PhotoRecord | None:
-        return self.docs.get(photo_id)
-
-    def update_processed(
+    def handle_request(
         self,
-        photo_id: str,
-        status: str,
-        thumbnail_key: str | None,
-        width: int | None,
-        height: int | None,
-        sha256: str | None,
-        size_bytes: int | None,
-        error_reason: str | None,
-        processed_at: str | None,
-    ) -> PhotoRecord | None:
-        existing = self.docs.get(photo_id)
-        if existing is None:
-            return None
-        updated = PhotoRecord(
-            id=existing.id,
-            owner_id=existing.owner_id,
-            owner_email=existing.owner_email,
-            title=existing.title,
-            album=existing.album,
-            original_name=existing.original_name,
-            s3_key=existing.s3_key,
-            thumbnail_key=thumbnail_key,
-            file_type=existing.file_type,
-            mime_type=existing.mime_type,
-            size_bytes=size_bytes if size_bytes is not None else existing.size_bytes,
-            width=width,
-            height=height,
-            sha256=sha256,
-            status=status,
-            error_reason=error_reason,
-            uploaded_at=existing.uploaded_at,
-            processed_at=processed_at,
-        )
-        self.docs[photo_id] = updated
-        return updated
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> tuple[int, bytes]:
+        if url == "https://oauth2.googleapis.com/token" and method == "POST":
+            assert body is not None
+            form_text = body.decode("utf-8")
+            assertion = form_text.split("assertion=")[1]
+            decoded = jwt.decode(
+                assertion,
+                self.expected_sa_public_key,
+                algorithms=["RS256"],
+                audience="https://oauth2.googleapis.com/token",
+            )
+            assert decoded["scope"] == "https://www.googleapis.com/auth/datastore"
+            return 200, json.dumps(
+                {"access_token": "mock-google-access-token", "expires_in": 3600}
+            ).encode("utf-8")
 
-    def delete(self, photo_id: str) -> None:
-        self.docs.pop(photo_id, None)
+        assert headers.get("Authorization") == "Bearer mock-google-access-token"
+        base = f"https://firestore.googleapis.com/v1/projects/{self.project_id}/databases/(default)/documents"
+
+        if url == f"{base}:runQuery" and method == "POST":
+            assert body is not None
+            query = json.loads(body.decode("utf-8"))["structuredQuery"]
+            owner_val = query["where"]["fieldFilter"]["value"]["stringValue"]
+            rows = []
+            for doc_id, fields in self.docs.items():
+                if fields.get("owner_id", {}).get("stringValue") == owner_val:
+                    rows.append(
+                        {
+                            "document": {
+                                "name": f"projects/{self.project_id}/databases/(default)/documents/photos/{doc_id}",
+                                "fields": fields,
+                            }
+                        }
+                    )
+            return 200, json.dumps(rows).encode("utf-8")
+
+        prefix = f"{base}/photos/"
+        assert url.startswith(prefix), f"Unexpected URL: {url}"
+        doc_part = url[len(prefix) :].split("?", 1)[0]
+
+        if method == "GET":
+            if doc_part not in self.docs:
+                return 404, b'{"error":{"code":404}}'
+            return 200, json.dumps(
+                {
+                    "name": f"projects/{self.project_id}/databases/(default)/documents/photos/{doc_part}",
+                    "fields": self.docs[doc_part],
+                }
+            ).encode("utf-8")
+
+        if method == "PATCH":
+            assert body is not None
+            incoming = json.loads(body.decode("utf-8"))["fields"]
+            if "?" in url and "updateMask.fieldPaths=" in url:
+                existing = dict(self.docs.get(doc_part, {}))
+                existing.update(incoming)
+                self.docs[doc_part] = existing
+            else:
+                self.docs[doc_part] = dict(incoming)
+            return 200, json.dumps(
+                {
+                    "name": f"projects/{self.project_id}/databases/(default)/documents/photos/{doc_part}",
+                    "fields": self.docs[doc_part],
+                }
+            ).encode("utf-8")
+
+        if method == "DELETE":
+            self.docs.pop(doc_part, None)
+            return 200, b"{}"
+
+        raise AssertionError(f"Unhandled {method} {url}")
 
 
 class CloudFrameLocalTests(unittest.TestCase):
@@ -157,7 +181,6 @@ class CloudFrameLocalTests(unittest.TestCase):
             self.assertEqual(item["height"], h)
             self.assertEqual(item["sha256"], hashlib.sha256(payload).hexdigest())
 
-            # Verify generated JPEG thumbnail is a real resized image
             thumb_res = self.client.get(item["thumbnail_url"])
             self.assertEqual(thumb_res.status_code, 200)
             self.assertEqual(thumb_res.headers["content-type"], "image/jpeg")
@@ -165,18 +188,15 @@ class CloudFrameLocalTests(unittest.TestCase):
                 self.assertEqual(thumb_img.format, "JPEG")
                 self.assertLessEqual(max(thumb_img.size), 480)
 
-            # Verify original download matches byte-for-byte
             dl_res = self.client.get(item["download_url"])
             self.assertEqual(dl_res.status_code, 200)
             self.assertEqual(dl_res.content, payload)
 
-        # Album filter
         travel = self.client.get("/api/photos?album=Travel")
         self.assertEqual(travel.status_code, 200)
         self.assertEqual(travel.json()["total"], 1)
         self.assertEqual(travel.json()["photos"][0]["title"], "Sunset")
 
-        # Delete first photo
         del_res = self.client.delete(f"/api/photos/{created_ids[0]}")
         self.assertEqual(del_res.status_code, 204)
         remaining = self.client.get("/api/photos")
@@ -206,47 +226,46 @@ class CloudFrameLocalTests(unittest.TestCase):
         self.assertEqual(too_big.status_code, 413)
 
 
-class EntraJWTAndSecretManagerTests(unittest.TestCase):
+class EntraJWTAndAWSSecretsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.public_key = self.private_key.public_key()
-        self.tenant_id = "11111111-1111-1111-1111-111111111111"
         self.client_id = "22222222-2222-2222-2222-222222222222"
 
-        payload_bytes = json.dumps(
-            {
-                "entra_tenant_id": self.tenant_id,
-                "entra_client_id": self.client_id,
-                "entra_api_audience": f"api://{self.client_id}",
-                "aws_access_key_id": "AKIA_TEST",
-                "aws_secret_access_key": "SECRET_TEST",
-                "webhook_secret": "super-webhook-secret",
-            }
-        ).encode("utf-8")
-
-        self.sm_client = MagicMock()
-        self.sm_client.access_secret_version.return_value = SimpleNamespace(
-            payload=SimpleNamespace(data=payload_bytes)
-        )
-        self.secret_provider = SecretManagerProvider(
-            secret_name="projects/demo/secrets/cloudframe/versions/latest",
+    def _build_verifier(self, tenant_cfg: str) -> tuple[AWSSecretsProvider, EntraJWTVerifier, MagicMock]:
+        sm_client = MagicMock()
+        sm_client.get_secret_value.return_value = {
+            "SecretString": json.dumps(
+                {
+                    "entra_tenant_id": tenant_cfg,
+                    "entra_client_id": self.client_id,
+                    "entra_api_audience": f"api://{self.client_id}",
+                    "gcp_project_id": "cloudframe-demo",
+                    "gcp_service_account_json": "{}",
+                }
+            )
+        }
+        provider = AWSSecretsProvider(
+            secret_arn="arn:aws:secretsmanager:eu-central-1:123:secret:cloudframe",
+            region_name="eu-central-1",
             cache_ttl_seconds=300,
-            client=self.sm_client,
+            client=sm_client,
         )
-
         fake_jwks = MagicMock()
         fake_jwks.get_signing_key_from_jwt.return_value = SimpleNamespace(
             key=self.public_key
         )
-        self.verifier = EntraJWTVerifier(
-            secret_provider=self.secret_provider,
+        verifier = EntraJWTVerifier(
+            secret_provider=provider,
             jwks_client_factory=lambda _url: fake_jwks,
         )
+        return provider, verifier, sm_client
 
     def _make_token(
         self,
         oid: str = "user-1",
-        email: str = "user1@uni.edu",
+        email: str = "user1@outlook.com",
+        tid: str = PERSONAL_MSA_TENANT_ID,
         exp_minutes: int = 30,
         aud: str | None = None,
         signing_key=None,
@@ -254,23 +273,26 @@ class EntraJWTAndSecretManagerTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         claims = {
             "oid": oid,
+            "tid": tid,
             "preferred_username": email,
             "name": f"User {oid}",
-            "iss": f"https://login.microsoftonline.com/{self.tenant_id}/v2.0",
+            "iss": f"https://login.microsoftonline.com/{tid}/v2.0",
             "aud": aud or self.client_id,
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(minutes=exp_minutes)).timestamp()),
         }
         return jwt.encode(claims, signing_key or self.private_key, algorithm="RS256")
 
-    def test_gcp_secret_manager_caches_secrets(self) -> None:
-        s1 = self.secret_provider.get_secrets()
-        s2 = self.secret_provider.get_secrets()
-        self.assertEqual(s1.entra_tenant_id, self.tenant_id)
-        self.assertEqual(s2.webhook_secret, "super-webhook-secret")
-        self.sm_client.access_secret_version.assert_called_once()
+    def test_aws_secrets_manager_caches_value(self) -> None:
+        provider, _, sm_client = self._build_verifier("consumers")
+        s1 = provider.get_secrets()
+        s2 = provider.get_secrets()
+        self.assertEqual(s1.entra_tenant_id, "consumers")
+        self.assertEqual(s2.gcp_project_id, "cloudframe-demo")
+        sm_client.get_secret_value.assert_called_once()
 
-    def test_entra_jwt_enforcement_and_owner_isolation(self) -> None:
+    def test_entra_consumers_and_org_jwt_validation_and_isolation(self) -> None:
+        provider, verifier, _ = self._build_verifier("consumers")
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             settings = Settings(
@@ -281,8 +303,8 @@ class EntraJWTAndSecretManagerTests(unittest.TestCase):
             object.__setattr__(settings, "auth_enabled", True)
             app = create_app(
                 settings=settings,
-                secret_provider=self.secret_provider,
-                verifier=self.verifier,
+                secret_provider=provider,
+                verifier=verifier,
             )
 
             with TestClient(app) as client:
@@ -314,8 +336,17 @@ class EntraJWTAndSecretManagerTests(unittest.TestCase):
                     401,
                 )
 
-                tok_a = self._make_token(oid="alice", email="alice@uni.edu")
-                tok_b = self._make_token(oid="bob", email="bob@uni.edu")
+                # Non-MSA tenant rejected when configured with "consumers"
+                org_token = self._make_token(tid="33333333-3333-3333-3333-333333333333")
+                self.assertEqual(
+                    client.get(
+                        "/api/photos", headers={"Authorization": f"Bearer {org_token}"}
+                    ).status_code,
+                    401,
+                )
+
+                tok_a = self._make_token(oid="alice", email="alice@outlook.com")
+                tok_b = self._make_token(oid="bob", email="bob@outlook.com")
 
                 up_a = client.post(
                     "/api/photos",
@@ -334,17 +365,45 @@ class EntraJWTAndSecretManagerTests(unittest.TestCase):
 
                 del_b = client.delete(
                     f"/api/photos/{photo_id}",
-                    headers={"Authorization": f"Bearer {tok_b}"},
+                    headers={"Authorization": f"Bearer {tok_b}"}
                 )
                 self.assertEqual(del_b.status_code, 404)
 
 
-class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
-    def test_presign_s3_lambda_thumbnailer_and_signed_gcp_callback(self) -> None:
-        webhook_secret = "cross-cloud-hmac-secret-123"
-        secret_provider = SecretManagerProvider(
-            secret_name="",
-            fallback=RuntimeSecrets(webhook_secret=webhook_secret),
+class CrossCloudAWSLambdaToFirestoreTests(unittest.TestCase):
+    def test_presign_s3_lambda_updates_firestore_directly(self) -> None:
+        sa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        sa_pem = sa_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        sa_json = json.dumps(
+            {
+                "client_email": "cloudframe-aws-firestore@cloudframe-demo.iam.gserviceaccount.com",
+                "private_key": sa_pem,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        )
+
+        fake_firestore_server = InMemoryFirestoreServer(
+            project_id="cloudframe-demo",
+            expected_sa_public_key=sa_key.public_key(),
+        )
+        rest_client = FirestoreRestClient(
+            project_id="cloudframe-demo",
+            service_account_json=sa_json,
+            collection_name="photos",
+            http_request=fake_firestore_server.handle_request,
+        )
+
+        secret_provider = AWSSecretsProvider(
+            secret_arn="",
+            region_name="eu-central-1",
+            fallback=RuntimeSecrets(
+                gcp_project_id="cloudframe-demo",
+                gcp_service_account_json=sa_json,
+            ),
         )
         settings = Settings(
             mode="cloud",
@@ -361,10 +420,14 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
         storage = S3PhotoStorage(
             bucket_name="cloudframe-prod-media",
             region_name="eu-central-1",
-            secret_provider=secret_provider,
             client=fake_s3,
         )
-        repo = FakeFirestoreRepo()
+        repo = FirestorePhotoRepository(
+            secret_provider=secret_provider,
+            collection_name="photos",
+            rest_client=rest_client,
+        )
+
         app = create_app(
             settings=settings,
             storage=storage,
@@ -373,7 +436,7 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
         )
 
         with TestClient(app) as client:
-            # 1. Browser requests presigned S3 upload URL from GCP Cloud Run API
+            # 1. API Lambda writes PROCESSING document into GCP Firestore & returns presigned S3 PUT
             presign = client.post(
                 "/api/photos/presign",
                 json={
@@ -387,32 +450,11 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
             self.assertEqual(presign.status_code, 201, presign.text)
             photo_id = presign.json()["photo"]["id"]
             self.assertEqual(presign.json()["photo"]["status"], "PROCESSING")
-            s3_key = repo.docs[photo_id].s3_key
+            s3_key = fake_firestore_server.docs[photo_id]["s3_key"]["stringValue"]
 
-            # 2. Invalid HMAC signature on internal webhook is rejected with 401
-            bad_sig = client.post(
-                "/api/internal/photo-processed",
-                headers={"X-CloudFrame-Signature": "sha256=deadbeef"},
-                json={"photo_id": photo_id, "status": "READY"},
-            )
-            self.assertEqual(bad_sig.status_code, 401)
-
-            # 3. Simulate AWS S3 ObjectCreated triggering processor Lambda, which
-            # creates a JPEG thumbnail in S3 and calls back FastAPI with valid HMAC.
+            # 2. S3 ObjectCreated triggers thumbnailer Lambda -> creates JPEG thumb -> patches Firestore
             lambda_s3 = MagicMock()
             lambda_s3.get_object.return_value = {"Body": io.BytesIO(SAMPLE_PNG)}
-            lambda_secrets = MagicMock()
-            lambda_secrets.get_secret_value.return_value = {
-                "SecretString": json.dumps({"webhook_secret": webhook_secret})
-            }
-
-            def forward_to_fastapi(_url: str, body: bytes, headers: dict[str, str]) -> int:
-                resp = client.post(
-                    "/api/internal/photo-processed",
-                    content=body,
-                    headers=headers,
-                )
-                return resp.status_code
 
             results = process_s3_event(
                 {
@@ -426,10 +468,7 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
                     ]
                 },
                 s3_client=lambda_s3,
-                secrets_client=lambda_secrets,
-                http_poster=forward_to_fastapi,
-                callback_url="https://api.example.run.app/api/internal/photo-processed",
-                secret_arn="arn:aws:secretsmanager:eu-central-1:123:secret:webhook",
+                firestore_client=rest_client,
             )
             self.assertEqual(results[0]["status"], "READY")
             lambda_s3.put_object.assert_called_once()
@@ -437,7 +476,7 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
             self.assertEqual(put_kwargs["Key"], f"thumbnails/{photo_id}.jpg")
             self.assertEqual(put_kwargs["ContentType"], "image/jpeg")
 
-            # Verify Firestore repo now reflects READY with dimensions & thumbnail URL
+            # 3. Listing via API Lambda reads READY state & presigned thumbnail URL from Firestore
             listing = client.get("/api/photos")
             self.assertEqual(listing.status_code, 200)
             item = listing.json()["photos"][0]
@@ -446,28 +485,29 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
             self.assertEqual(item["height"], 600)
             self.assertIn(f"thumbnails/{photo_id}.jpg", item["thumbnail_url"])
 
-            # 4. Corrupted image uploaded directly to S3 is deleted and marked REJECTED
+            # 4. Corrupted upload into S3 -> thumbnailer deletes object and marks REJECTED in Firestore
             bad_id = "88888888-8888-4888-8888-888888888888"
-            repo.create(
-                PhotoRecord(
-                    id=bad_id,
-                    owner_id="local-dev-user",
-                    owner_email="local@cloudframe.dev",
-                    title="Corrupt",
-                    album="Other",
-                    original_name="bad.jpg",
-                    s3_key=f"originals/{bad_id}.jpg",
-                    thumbnail_key=None,
-                    file_type="JPG",
-                    mime_type="image/jpeg",
-                    size_bytes=10,
-                    width=None,
-                    height=None,
-                    sha256=None,
-                    status="PROCESSING",
-                    error_reason=None,
-                    uploaded_at="2026-12-11T00:00:00Z",
-                )
+            fake_firestore_server.docs[bad_id] = encode_fields(
+                {
+                    "id": bad_id,
+                    "owner_id": "local-dev-user",
+                    "owner_email": "local@cloudframe.dev",
+                    "title": "Corrupt",
+                    "album": "Other",
+                    "original_name": "bad.jpg",
+                    "s3_key": f"originals/{bad_id}.jpg",
+                    "thumbnail_key": None,
+                    "file_type": "JPG",
+                    "mime_type": "image/jpeg",
+                    "size_bytes": 10,
+                    "width": None,
+                    "height": None,
+                    "sha256": None,
+                    "status": "PROCESSING",
+                    "error_reason": None,
+                    "uploaded_at": "2026-12-11T00:00:00Z",
+                    "processed_at": None,
+                }
             )
             corrupt_s3 = MagicMock()
             corrupt_s3.get_object.return_value = {"Body": io.BytesIO(b"corrupt-bytes")}
@@ -483,16 +523,16 @@ class CrossCloudS3LambdaAndWebhookTests(unittest.TestCase):
                     ]
                 },
                 s3_client=corrupt_s3,
-                secrets_client=lambda_secrets,
-                http_poster=forward_to_fastapi,
-                callback_url="https://api.example.run.app/api/internal/photo-processed",
-                secret_arn="arn:aws:secretsmanager:eu-central-1:123:secret:webhook",
+                firestore_client=rest_client,
             )
             self.assertEqual(corrupt_res[0]["status"], "REJECTED")
             corrupt_s3.delete_object.assert_called_once_with(
                 Bucket="cloudframe-prod-media", Key=f"originals/{bad_id}.jpg"
             )
-            self.assertEqual(repo.docs[bad_id].status, "REJECTED")
+            self.assertEqual(
+                fake_firestore_server.docs[bad_id]["status"]["stringValue"],
+                "REJECTED",
+            )
 
 
 if __name__ == "__main__":

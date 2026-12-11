@@ -1,4 +1,4 @@
-"""Business logic for CloudFrame gallery uploads, listing, webhooks, and deletions."""
+"""Business logic for CloudFrame gallery uploads, listing, media access, and deletion."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from .repository import PhotoRecord
 from .schemas import (
     PhotoItem,
     PhotoListResponse,
-    PhotoProcessedWebhook,
     PresignUploadRequest,
     PresignUploadResponse,
 )
@@ -34,18 +33,6 @@ class PhotoRepositoryProtocol(Protocol):
     def create(self, record: PhotoRecord) -> PhotoRecord: ...
     def list_by_owner(self, owner_id: str, album: str | None = None) -> list[PhotoRecord]: ...
     def get_by_id(self, photo_id: str) -> PhotoRecord | None: ...
-    def update_processed(
-        self,
-        photo_id: str,
-        status: str,
-        thumbnail_key: str | None,
-        width: int | None,
-        height: int | None,
-        sha256: str | None,
-        size_bytes: int | None,
-        error_reason: str | None,
-        processed_at: str | None,
-    ) -> PhotoRecord | None: ...
     def delete(self, photo_id: str) -> None: ...
 
 
@@ -389,26 +376,6 @@ class PhotoService:
                 detail="Media file not found on disk.",
             )
         return path, mime, record.original_name
-
-    def apply_processed_webhook(self, payload: PhotoProcessedWebhook) -> PhotoItem:
-        """Apply thumbnail & inspection metadata reported by the AWS S3 Lambda."""
-        updated = self.repository.update_processed(
-            photo_id=payload.photo_id,
-            status=payload.status,
-            thumbnail_key=payload.thumbnail_key,
-            width=payload.width,
-            height=payload.height,
-            sha256=payload.sha256,
-            size_bytes=payload.size_bytes,
-            error_reason=payload.error_reason,
-            processed_at=payload.processed_at or self._utc_now_iso(),
-        )
-        if updated is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Photo record not found.",
-            )
-        return self._to_schema(updated)
 
     def delete_photo(self, photo_id: str, user: AuthenticatedUser) -> None:
         """Delete a photo's S3/local objects and metadata record."""

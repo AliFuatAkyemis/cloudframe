@@ -3,51 +3,50 @@ set -euo pipefail
 
 cat <<'EOF'
 ===============================================================================
-CloudFrame One-Time Bootstrap Reference (AWS + Google Cloud + Entra ID)
+CloudFrame Zero-Card Bootstrap Reference (AWS + Spark GCP/Firebase + Entra ID)
 ===============================================================================
-Run AWS commands in AWS CloudShell and GCP commands in Google Cloud Shell.
-
 Repo: AliFuatAkyemis/cloudframe
 
-1. AWS (Terraform S3 remote state + GitHub OIDC IAM role + $5 Budget)
+1. AWS CloudShell (Terraform S3 remote state + GitHub OIDC IAM role + $5 Budget)
 -------------------------------------------------------------------------------
 AWS_REGION="eu-central-1"
-AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text --no-cli-pager)
 AWS_STATE_BUCKET="cloudframe-tfstate-${AWS_ACCOUNT_ID}"
+GITHUB_REPO="AliFuatAkyemis/cloudframe"
 
 aws s3api create-bucket \
   --bucket "$AWS_STATE_BUCKET" \
   --region "$AWS_REGION" \
-  --create-bucket-configuration LocationConstraint="$AWS_REGION"
+  --create-bucket-configuration LocationConstraint="$AWS_REGION" \
+  --no-cli-pager
 
 aws s3api put-bucket-versioning \
   --bucket "$AWS_STATE_BUCKET" \
-  --versioning-configuration Status=Enabled
+  --versioning-configuration Status=Enabled \
+  --no-cli-pager
 
 aws s3api put-public-access-block \
   --bucket "$AWS_STATE_BUCKET" \
   --public-access-block-configuration \
-    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true \
+  --no-cli-pager
 
-# (Create OIDC provider if not already present in account, then create IAM role
-#  scoped to repo:AliFuatAkyemis/cloudframe:*)
+# Create GitHub OIDC role scoped strictly to AliFuatAkyemis/cloudframe
 
-2. Google Cloud (GCS remote state + Workload Identity Federation OIDC + Deploy SA)
+2. Google Cloud Shell (Zero Credit Card — Workload Identity Federation OIDC)
 -------------------------------------------------------------------------------
-GCP_PROJECT_ID="$(gcloud config get-value project)"
-GCP_REGION="europe-west3"
-GCP_STATE_BUCKET="cloudframe-tfstate-${GCP_PROJECT_ID}"
+GCP_PROJECT_ID="your-firebase-project-id"
+gcloud config set project "$GCP_PROJECT_ID"
 GITHUB_REPO="AliFuatAkyemis/cloudframe"
 
-gcloud storage buckets create "gs://${GCP_STATE_BUCKET}" \
-  --location="$GCP_REGION" \
-  --uniform-bucket-level-access
+gcloud services enable iam.googleapis.com iamcredentials.googleapis.com \
+  cloudresourcemanager.googleapis.com sts.googleapis.com
 
 gcloud iam service-accounts create cloudframe-github-deploy \
   --display-name="CloudFrame GitHub Actions Deployer"
 
 DEPLOY_SA="cloudframe-github-deploy@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
-for ROLE in roles/editor roles/resourcemanager.projectIamAdmin roles/secretmanager.admin roles/run.admin roles/firebase.admin roles/firebasehosting.admin roles/serviceusage.serviceUsageAdmin roles/iam.serviceAccountAdmin roles/artifactregistry.admin; do
+for ROLE in roles/datastore.owner roles/firebase.admin roles/firebasehosting.admin roles/serviceusage.serviceUsageAdmin roles/iam.serviceAccountAdmin roles/iam.serviceAccountKeyAdmin roles/resourcemanager.projectIamAdmin; do
   gcloud projects add-iam-policy-binding "$GCP_PROJECT_ID" \
     --member="serviceAccount:${DEPLOY_SA}" \
     --role="$ROLE"

@@ -2,30 +2,27 @@
 
 from typing import Callable
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
-from .auth import AuthenticatedUser, verify_webhook_signature
+from .auth import AuthenticatedUser
 from .config import Settings
 from .schemas import (
     HealthResponse,
     PhotoItem,
     PhotoListResponse,
-    PhotoProcessedWebhook,
     PresignUploadRequest,
     PresignUploadResponse,
 )
-from .secrets import SecretManagerProvider
 from .service import PhotoService
 
 
 def create_router(
     service: PhotoService,
     settings: Settings,
-    secret_provider: SecretManagerProvider,
     get_current_user: Callable[..., AuthenticatedUser],
 ) -> APIRouter:
-    """Build the API router bound to PhotoService, auth, and webhook verification."""
+    """Build the API router bound to PhotoService and Entra JWT authentication."""
     router = APIRouter(prefix="/api")
 
     @router.get("/health", response_model=HealthResponse)
@@ -96,23 +93,5 @@ def create_router(
     ) -> Response:
         service.delete_photo(photo_id, user)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-    @router.post("/internal/photo-processed", response_model=PhotoItem)
-    async def photo_processed_webhook(
-        request: Request,
-        x_cloudframe_signature: str | None = Header(default=None),
-    ) -> PhotoItem:
-        raw_body = await request.body()
-        secrets = secret_provider.get_secrets()
-        if not verify_webhook_signature(
-            raw_body, x_cloudframe_signature, secrets.webhook_secret
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid webhook signature.",
-            )
-
-        payload = PhotoProcessedWebhook.model_validate_json(raw_body)
-        return service.apply_processed_webhook(payload)
 
     return router
