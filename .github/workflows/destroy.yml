@@ -1,0 +1,101 @@
+name: Destroy Multi-Cloud Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type DESTROY to confirm tearing down AWS and GCP resources'
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate-confirmation:
+    name: Validate Confirmation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify DESTROY input
+        if: ${{ inputs.confirm != 'DESTROY' }}
+        run: |
+          echo "Confirmation input did not match DESTROY. Aborting."
+          exit 1
+
+  destroy-aws:
+    name: Destroy AWS Stack
+    needs: validate-confirmation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create stub Lambda package for Terraform destroy graph
+        run: ./scripts/package_lambda.sh --skip-deps
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-central-1' }}
+
+      - name: Terraform Destroy (AWS)
+        working-directory: infra/aws
+        env:
+          TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
+          TF_VAR_webhook_secret: ${{ secrets.CLOUDFRAME_WEBHOOK_SECRET }}
+          TF_VAR_budget_alert_email: ${{ secrets.BUDGET_ALERT_EMAIL || '' }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.AWS_TFSTATE_BUCKET }}" \
+            -backend-config="key=cloudframe-aws.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
+          terraform destroy -auto-approve
+
+  destroy-gcp:
+    name: Destroy GCP Stack
+    needs: validate-confirmation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud via OIDC
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Terraform Destroy (GCP)
+        working-directory: infra/gcp
+        env:
+          TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_gcp_region: ${{ vars.GCP_REGION || 'europe-west3' }}
+          TF_VAR_firestore_location: ${{ vars.FIRESTORE_LOCATION || 'eur3' }}
+          TF_VAR_container_image: "${{ vars.GCP_REGION || 'europe-west3' }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/cloudframe-prod/cloudframe-api:latest"
+          TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
+          TF_VAR_aws_s3_bucket: "destroy-placeholder"
+          TF_VAR_entra_tenant_id: ${{ secrets.ENTRA_TENANT_ID }}
+          TF_VAR_entra_client_id: ${{ secrets.ENTRA_CLIENT_ID }}
+          TF_VAR_entra_api_audience: ${{ secrets.ENTRA_API_AUDIENCE || '' }}
+          TF_VAR_aws_access_key_id: "destroy-placeholder"
+          TF_VAR_aws_secret_access_key: "destroy-placeholder"
+          TF_VAR_webhook_secret: ${{ secrets.CLOUDFRAME_WEBHOOK_SECRET }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.GCP_TFSTATE_BUCKET }}" \
+            -backend-config="prefix=cloudframe-gcp"
+          terraform destroy -auto-approve

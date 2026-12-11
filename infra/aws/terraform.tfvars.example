@@ -1,0 +1,9 @@
+project_name         = "cloudframe"
+environment          = "prod"
+aws_region           = "eu-central-1"
+cors_allowed_origins = ["http://localhost:5173", "https://your-project-id.web.app"]
+callback_url         = "https://your-cloud-run-url.run.app/api/internal/photo-processed"
+webhook_secret       = "replace-with-random-hex"
+lambda_package_path  = "../../dist/lambdas/thumbnailer_lambda.zip"
+budget_limit_usd     = "5"
+budget_alert_email   = "you@example.com"

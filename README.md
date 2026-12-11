@@ -1,8 +1,8 @@
-# StudyDrop — Multi-Cloud Study Material Workspace
+# CloudFrame — Multi-Cloud Photo Gallery (AWS + Google Cloud + Entra ID)
 
-StudyDrop is a serverless, multi-cloud study material management web application built across **Microsoft Azure** and **Amazon Web Services (AWS)**. Users authenticate with **Microsoft Entra ID**, upload PDF/PNG/JPG study files directly to a private **Amazon S3** bucket via short-lived presigned URLs, trigger an event-driven **AWS Lambda** file validator/inspector, query metadata from **Amazon DynamoDB**, and track custom usage events in **Google Analytics 4**.
+CloudFrame is a serverless multi-cloud photo gallery built across **Google Cloud Platform (GCP)** and **Amazon Web Services (AWS)**, with **Microsoft Entra ID** authentication and **Google Analytics 4** event tracking.
 
-It also supports a **100% local MVP mode** (`./dev.sh`) backed by SQLite and the local filesystem for rapid development.
+Users sign in with Microsoft Entra ID, upload JPG/PNG/WEBP photos with title and album tags directly to a private **Amazon S3** bucket via short-lived presigned URLs, trigger an event-driven **AWS Lambda** thumbnail generator (Pillow), receive signed cross-cloud callbacks into **GCP Cloud Run** to update **Cloud Firestore**, and view/download photos via presigned URLs.
 
 ---
 
@@ -11,19 +11,19 @@ It also supports a **100% local MVP mode** (`./dev.sh`) backed by SQLite and the
 - **Demo Video (≤ 10 minutes):** `[Add YouTube Unlisted / OneDrive / Google Drive Link Here]`
 
 <details>
-<summary>10-Minute Demo Recording Checklist</summary>
+<summary>10-Minute Demo Script Checklist</summary>
 
-1. **0:00 – 1:00 — Idea & Architecture Diagram:** Walk through the Azure + AWS multi-cloud diagram and cross-cloud flow.
+1. **0:00 – 1:00 — Idea & Architecture Diagram:** Explain the CloudFrame photo gallery and cross-cloud AWS + GCP + Entra ID flow.
 2. **1:00 – 5:00 — Live Running App:**
-   - Sign in with Microsoft Entra ID on the Azure Static Web Apps URL.
-   - Upload a study PDF/PNG/JPG (showing DynamoDB `PENDING` -> S3 `ObjectCreated` -> Processor Lambda -> `PROCESSED` with SHA-256 + page/dimension summary).
-   - Download the file via presigned S3 URL.
-   - Show custom events (`sign_in_microsoft`, `upload_study_material`, `download_study_material`) appearing in GA4 Real-time view.
-3. **5:00 – 9:00 — Infrastructure, CI/CD & Secrets:**
-   - Walk through `infra/azure/` and `infra/aws/` Terraform modules and remote state config.
-   - Show GitHub Actions PR `terraform plan` and `main` merge `deploy` runs using OIDC.
-   - Show Entra ID configuration stored in AWS Secrets Manager (`studydrop/prod/entra-auth`), never in git or plain Lambda env vars.
-4. **9:00 – 10:00 — Cost & Improvements:** Show AWS/Azure billing dashboards ($0–$1) and describe future improvements (virus scanning, thumbnail generation, custom domain).
+   - Sign in with **Microsoft Entra ID** on the Firebase Hosting URL.
+   - Upload a photo -> show `PROCESSING` in Firestore -> S3 `ObjectCreated:*` triggers AWS Lambda thumbnailer -> card updates to `READY` with thumbnail, dimensions, and SHA-256.
+   - Filter by album, open Lightbox, download original, delete photo.
+   - Show custom events (`sign_in_microsoft`, `upload_photo`, `view_photo`, `download_photo`) in **GA4 Real-time**.
+3. **5:00 – 9:00 — Terraform, CI/CD & Secrets:**
+   - Walk through `infra/aws/` and `infra/gcp/` + remote state backends.
+   - Show a Pull Request `terraform plan` run and a `main` merge `deploy` run using OIDC.
+   - Show secrets stored in **GCP Secret Manager** and **AWS Secrets Manager** (never in code/git or plain app settings).
+4. **9:00 – 10:00 — Costs & Future Improvements:** Show AWS/GCP billing screens (< $0.50) and improvements (EXIF camera tags, CloudFront/CDN caching, multi-user shared albums).
 
 </details>
 
@@ -33,201 +33,174 @@ It also supports a **100% local MVP mode** (`./dev.sh`) backed by SQLite and the
 
 ```mermaid
 flowchart LR
-    User["Student Browser"] -->|"HTTPS SPA"| SWA["Azure Static Web Apps (Free)"]
+    User["Browser (React + MSAL + GA4)"] -->|"HTTPS SPA"| FB["GCP Firebase Hosting"]
     User -->|"OIDC Sign-In"| Entra["Microsoft Entra ID"]
-    User -->|"gtag events"| GA4["Google Analytics 4"]
+    User -->|"gtag custom events"| GA4["Google Analytics 4"]
 
-    User -->|"REST + Bearer JWT"| APIGW["AWS API Gateway (HTTP API v2)"]
-    APIGW -->|"Invoke"| APILambda["AWS Lambda: studydrop-api (FastAPI + Mangum)"]
-
-    APILambda -->|"GetSecretValue (Entra Config)"| Secrets["AWS Secrets Manager"]
-    APILambda -->|"Verify RS256 JWKS"| Entra
-    APILambda -->|"PutItem / Query / GetItem"| DDB["Amazon DynamoDB (On-Demand)"]
-    APILambda -->|"Presigned PUT & GET URLs"| S3["Amazon S3 (Private Bucket)"]
+    User -->|"REST + Entra Bearer JWT"| Run["GCP Cloud Run (FastAPI)"]
+    Run -->|"AccessSecretVersion"| GCPSecrets["GCP Secret Manager"]
+    Run -->|"Verify RS256 JWKS"| Entra
+    Run -->|"Read / Write Metadata"| FS["GCP Cloud Firestore (Native)"]
+    Run -->|"Generate Presigned PUT / GET"| S3["AWS S3 (Private Bucket)"]
 
     User -->|"Direct Presigned PUT / GET"| S3
-    S3 -->|"s3:ObjectCreated:*"| ProcLambda["AWS Lambda: studydrop-processor"]
-    ProcLambda -->|"Read / Reject Invalid"| S3
-    ProcLambda -->|"UpdateItem (SHA-256, Summary, Status)"| DDB
+    S3 -->|"s3:ObjectCreated:* (originals/)"| Lambda["AWS Lambda (Pillow Thumbnailer)"]
+    Lambda -->|"Write thumbnails/*.jpg"| S3
+    Lambda -->|"GetSecretValue (HMAC Key)"| AWSSecrets["AWS Secrets Manager"]
+    Lambda -->|"POST /api/internal/photo-processed (HMAC Signed)"| Run
 ```
 
-### Component Breakdown (Which Cloud & Why)
+### Component Placement (Which Cloud & Why)
 
-| Component | Cloud / Service | Why This Provider & Service |
+| Component | Provider / Service | Justification |
 | --- | --- | --- |
-| **Web Interface** | **Azure Static Web Apps (Free)** | Global static SPA hosting with HTTPS and zero-cost student/free tier. |
-| **Authentication** | **Microsoft Entra ID (SPA + JWT)** | Native Microsoft OIDC identity; browser uses `@azure/msal-react`, backend validates RS256 tokens against Entra JWKS. |
-| **Backend API** | **AWS API Gateway HTTP API + Lambda (`studydrop-api`)** | Scales to zero, HTTP API v2 is ~70% cheaper than REST API v1, runs FastAPI via Mangum. |
-| **Database** | **Amazon DynamoDB (`PAY_PER_REQUEST`)** | Serverless NoSQL with `owner_id-uploaded_at-index` GSI; zero idle cost, well within Always Free 25 GB / 25 WCU/RCU. |
-| **Object Storage** | **Amazon S3 (Private Bucket)** | Private object store with public access blocked; browser uploads/downloads via short-lived presigned URLs so binary files never hit Lambda memory limits. |
-| **Event-Driven Function** | **AWS Lambda (`studydrop-processor`)** | Triggered asynchronously by `s3:ObjectCreated:*`; inspects magic bytes, computes SHA-256, extracts PDF page count or PNG/JPG dimensions, and deletes/rejects spoofed uploads. |
-| **Secrets** | **AWS Secrets Manager** | Stores Entra ID tenant/client config (`studydrop/prod/entra-auth`); `studydrop-api` only receives `STUDYDROP_SECRET_ARN` and fetches at runtime. |
-| **Analytics** | **Google Analytics 4 (`gtag.js`)** | Tracks page views and custom events (`sign_in_microsoft`, `upload_study_material`, `download_study_material`). |
-| **IaC & Remote State** | **Terraform (`infra/aws`, `infra/azure`)** | Separate state stacks per cloud using S3 native lockfile (`use_lockfile = true`) and Azure Blob Storage backend. |
-| **CI/CD** | **GitHub Actions + OIDC** | Passwordless `id-token: write` federation to AWS IAM and Microsoft Entra ID; PRs run tests + `terraform plan`, merges to `main` deploy end-to-end. |
+| **Web Frontend** | **GCP Firebase Hosting** | Free global HTTPS CDN hosting for the React + Vite SPA (`10 GB` storage / `360 MB/day` free). |
+| **Backend API** | **GCP Cloud Run (`min_instance_count = 0`)** | Serverless container running FastAPI; scales to zero with generous Always Free quota (`2M` reqs/mo). |
+| **Database** | **GCP Cloud Firestore (Native)** | Serverless document database storing photo metadata, albums, dimensions, and status (`1 GB`, `50k` reads/day free). |
+| **Object Storage** | **AWS S3 (Private Bucket)** | Private bucket (`block_public_acls = true`) storing `originals/` and `thumbnails/`; browser uploads/downloads directly via presigned URLs. |
+| **Event-Driven Function** | **AWS Lambda (`cloudframe-prod-thumbnailer`)** | Triggered asynchronously by `s3:ObjectCreated:*` on `originals/`; validates image with Pillow, generates 480px JPEG thumbnail in `thumbnails/`, and sends an HMAC-SHA256 signed webhook back to Cloud Run. |
+| **Secrets** | **GCP Secret Manager + AWS Secrets Manager** | GCP Secret Manager holds Entra config, AWS S3 signer keys, and webhook HMAC secret; AWS Secrets Manager holds the webhook HMAC secret for Lambda. Zero secrets in git or plain env vars. |
+| **Authentication** | **Microsoft Entra ID** | Free Entra ID App Registration (no Azure subscription required); browser authenticates via `@azure/msal-react`, Cloud Run verifies RS256 JWTs against Entra JWKS. |
+| **Analytics** | **Google Analytics 4 (`gtag.js`)** | Tracks page views and custom events (`sign_in_microsoft`, `upload_photo`, `view_photo`, `download_photo`, `delete_photo`). |
+| **IaC & Remote State** | **Terraform (`infra/aws`, `infra/gcp`)** | Separate state stacks using AWS S3 (`use_lockfile = true`) and Google Cloud Storage remote backends. |
+| **CI/CD** | **GitHub Actions + OIDC** | Passwordless `id-token: write` to AWS IAM OIDC and GCP Workload Identity Federation; PRs run tests + `terraform plan`, merges to `main` deploy end-to-end. |
 
 ---
 
 ## Project Structure
 
 ```text
-study-drop/
+cloudframe/
 ├── .github/workflows/
-│   ├── pr-checks.yml            # PR: pytest, Vite build, OIDC terraform plan (AWS + Azure)
-│   ├── deploy.yml               # main: checks -> Azure IaC -> AWS IaC -> SWA build & deploy -> smoke test
+│   ├── pr-checks.yml            # PR: pytest, Vite build, OIDC terraform plan (AWS + GCP)
+│   ├── deploy.yml               # main: checks -> AWS IaC -> GCP Docker/IaC -> callback sync -> Firebase deploy
 │   └── destroy.yml              # manual workflow_dispatch: terraform destroy both clouds
 ├── backend/
+│   ├── Dockerfile               # Cloud Run container image
 │   ├── app/
-│   │   ├── auth.py              # Entra ID RS256 JWT verifier + local dev bypass
-│   │   ├── config.py            # Environment-driven settings (local vs aws)
-│   │   ├── inspector.py         # Pure-Python magic-byte, SHA-256, PDF/PNG/JPG inspector
-│   │   ├── lambda_handler.py    # Mangum ASGI adapter for AWS Lambda
-│   │   ├── main.py              # FastAPI wiring + CORS + lifespan
-│   │   ├── repository.py        # SQLiteFileRepository + DynamoDBFileRepository
-│   │   ├── routes.py            # /api/health, /api/files, /api/files/presign, download routes
-│   │   ├── schemas.py           # Pydantic request/response models
-│   │   ├── secrets.py           # AWS Secrets Manager loader with TTL cache
-│   │   ├── service.py           # Shared FileService business logic
-│   │   └── storage.py           # LocalFileStorage + S3FileStorage (presigned URLs)
+│   │   ├── auth.py              # Microsoft Entra RS256 JWKS verifier + HMAC webhook verification
+│   │   ├── config.py            # Local vs cloud settings
+│   │   ├── imaging.py           # Pillow validation, EXIF normalization, SHA-256, JPEG thumbnailer
+│   │   ├── main.py              # FastAPI app factory & CORS
+│   │   ├── repository.py        # SQLitePhotoRepository (local) + FirestorePhotoRepository (GCP)
+│   │   ├── routes.py            # /api/health, /api/photos, /api/photos/presign, /api/internal/photo-processed
+│   │   ├── schemas.py           # Pydantic v2 models
+│   │   ├── secrets.py           # GCP Secret Manager loader with TTL cache
+│   │   ├── service.py           # Shared PhotoService business logic
+│   │   └── storage.py           # LocalPhotoStorage + S3PhotoStorage (presigned URLs)
 │   ├── processor/
-│   │   └── handler.py           # S3 ObjectCreated event-triggered Lambda handler
-│   ├── tests/
-│   │   └── test_studydrop.py    # Unit & integration tests (local, RS256 JWT, AWS mocks, S3 event)
-│   ├── requirements.txt
-│   ├── requirements-lambda.txt
-│   └── requirements-ci.txt
+│   │   └── handler.py           # S3-triggered AWS Lambda handler
+│   └── tests/
+│       └── test_cloudframe.py   # Local, RS256 Entra JWT, Secret Manager, S3 Lambda + HMAC callback tests
 ├── frontend/
-│   ├── public/staticwebapp.config.json
+│   ├── firebase.json            # Firebase Hosting SPA rewrites & security headers
 │   ├── src/
-│   │   ├── auth/msalConfig.ts   # MSAL configuration & silent/popup token acquisition
-│   │   ├── components/          # Header, SignInView, UploadZone, FileList
-│   │   ├── services/fileService.ts
-│   │   ├── types/file.ts
+│   │   ├── auth/msalConfig.ts   # MSAL configuration & token acquisition
+│   │   ├── components/          # Header, SignInView, UploadModal, PhotoGrid, LightboxModal
+│   │   ├── services/photoService.ts
+│   │   ├── types/photo.ts
 │   │   └── utils/               # format.ts + analytics.ts (GA4)
 │   └── .env.example
 ├── infra/
-│   ├── aws/                     # S3, DynamoDB, Secrets Manager, Lambdas, IAM, API GW, Budgets
-│   └── azure/                   # Resource Group, Static Web App (Free), optional Budget
+│   ├── aws/                     # S3, Secrets Manager, IAM, Thumbnailer Lambda, $5 Budget
+│   └── gcp/                     # APIs, Artifact Registry, Firestore, Secret Manager, Cloud Run, Firebase Hosting
 ├── scripts/
-│   ├── bootstrap-state.sh       # One-time CLI bootstrap reference for state buckets & OIDC
-│   └── package_lambdas.sh       # Packages api_lambda.zip & processor_lambda.zip
-├── dev.sh                       # Single-command local runner
+│   ├── bootstrap-cloud.sh       # One-time AWS & GCP bootstrap CLI reference
+│   └── package_lambda.sh        # Packages Pillow + processor Lambda ZIP
+├── dev.sh                       # Single-command local dev runner
 └── README.md
 ```
 
 ---
 
-## Local Development (SQLite + Local Filesystem)
-
-### Prerequisites
-
-- **Python** 3.10+
-- **Node.js** 18+ and **npm**
-
-### Setup & Run
+## Local Development (`./dev.sh`)
 
 ```bash
-# 1. Backend dependencies (optional if fastapi, uvicorn, python-multipart, PyJWT are already in system python3)
+# Backend deps (optional if fastapi, uvicorn, python-multipart, PyJWT, Pillow are already installed)
 python3 -m venv backend/.venv
 backend/.venv/bin/pip install -r backend/requirements.txt
 
-# 2. Frontend dependencies
+# Frontend deps
 cd frontend && npm install && cd ..
 
-# 3. Start both servers (Frontend :5173, Backend :8000)
+# Start local FastAPI (:8000) + Vite (:5173)
 ./dev.sh
 ```
 
-`dev.sh` uses `backend/.venv/bin/python` when present and falls back to the system `python3` if dependencies are already installed there. Local files are stored in `backend/uploads/` and metadata in `backend/data/studydrop.db` (overridable via `STUDYDROP_UPLOAD_DIR` and `STUDYDROP_DB_PATH`).
+Local mode stores originals/thumbnails under `backend/storage/` and metadata in `backend/data/cloudframe.db`.
 
 ---
 
-## Cloud Deployment & CI/CD Setup
+## Cloud Deployment & Manual Bootstrap
 
 ### Resources Created Once by Hand (and Justification)
 
-Per course rules, every cloud resource created manually outside Terraform is listed and justified below:
+1. **Terraform Remote State Buckets** (`AWS S3` bucket + `GCP GCS` bucket): Cannot be created inside the same Terraform root modules that store state in them.
+2. **OIDC Trust Identities** (`AWS IAM OIDC Provider + Role` and `GCP Workload Identity Pool/Provider + Deploy Service Account`): Needed before GitHub Actions can authenticate without static keys to run Terraform.
+3. **Microsoft Entra ID SPA App Registration** (`CloudFrame Web`): Free app registration (no Azure subscription required) providing OAuth/OIDC client ID and tenant ID with SPA redirect URIs.
+4. **Google Analytics 4 Property**: Web data stream created in GA4 UI to obtain `G-XXXXXXXXXX`.
+5. **Initial $5 Billing Budget Alerts**: Configured in AWS Budgets and GCP Billing before provisioning resources.
 
-1. **Terraform Remote State Storage** (`AWS S3 state bucket` + `Azure Storage Account & tfstate container`): Cannot be provisioned inside the same Terraform root module that stores its own state in them.
-2. **GitHub Actions OIDC Trust** (`AWS IAM OIDC Identity Provider + Deploy Role` and `Microsoft Entra ID Federated App + Contributor/Storage Blob Data Contributor roles`): Required before GitHub Actions can authenticate passwordlessly to run `terraform apply`.
-3. **Microsoft Entra ID SPA App Registration** (`StudyDrop Web`): Registered in Azure Portal with SPA redirect URIs (`http://localhost:5173` and the deployed `https://<app>.azurestaticapps.net`) and ID token issuance enabled.
-4. **Google Analytics 4 Property**: Web data stream created in GA4 UI to obtain the `G-XXXXXXXXXX` Measurement ID.
-5. **Initial Account Billing Alerts**: $5 monthly budget alerts configured on AWS and Azure accounts before provisioning resources.
+Reference CLI commands are in [`scripts/bootstrap-cloud.sh`](scripts/bootstrap-cloud.sh).
 
-Helper commands for steps 1–3 are documented in [`scripts/bootstrap-state.sh`](scripts/bootstrap-state.sh).
+### GitHub Repository Secrets & Variables
 
-### Required GitHub Repository Secrets & Variables
+#### Repository Secrets (`Settings -> Secrets and variables -> Actions -> Secrets`)
 
-#### Secrets (`Settings -> Secrets and variables -> Actions -> Secrets`)
-
-| Secret Name | Purpose |
+| Secret | Value |
 | --- | --- |
-| `AWS_DEPLOY_ROLE_ARN` | IAM Role ARN assumed by GitHub Actions via OIDC |
-| `AWS_TFSTATE_BUCKET` | S3 bucket name for AWS Terraform remote state |
-| `AZURE_CLIENT_ID` | App ID of the GitHub OIDC deployment Service Principal |
-| `AZURE_TENANT_ID` | Azure subscription tenant ID |
-| `AZURE_SUBSCRIPTION_ID` | Target Azure subscription ID |
-| `AZURE_TFSTATE_RG` | Resource Group containing the Azure `tfstate` storage account |
-| `AZURE_TFSTATE_STORAGE` | Storage Account name containing the `tfstate` container |
-| `ENTRA_TENANT_ID` | Tenant ID for user sign-in (stored in AWS Secrets Manager & SPA build) |
-| `ENTRA_CLIENT_ID` | SPA App Registration Client ID (stored in AWS Secrets Manager & SPA build) |
-| `ENTRA_API_AUDIENCE` | Optional custom API audience (leave empty if using ID token / client ID) |
-| `ENTRA_API_SCOPE` | Optional custom API scope for MSAL (leave empty for default OIDC scopes) |
-| `BUDGET_ALERT_EMAIL` | Email address for AWS/Azure $5 budget alerts |
+| `AWS_DEPLOY_ROLE_ARN` | AWS IAM Role ARN (`arn:aws:iam::<acct>:role/cloudframe-github-deploy`) |
+| `AWS_TFSTATE_BUCKET` | AWS S3 bucket for Terraform state |
+| `GCP_PROJECT_ID` | Google Cloud Project ID |
+| `GCP_TFSTATE_BUCKET` | GCS bucket for Terraform state |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | Full resource path `projects/<num>/locations/global/workloadIdentityPools/github-pool/providers/github-provider` |
+| `GCP_SERVICE_ACCOUNT` | `cloudframe-github-deploy@<project-id>.iam.gserviceaccount.com` |
+| `ENTRA_TENANT_ID` | Microsoft Entra ID Tenant ID |
+| `ENTRA_CLIENT_ID` | Microsoft Entra ID SPA Application (Client) ID |
+| `CLOUDFRAME_WEBHOOK_SECRET` | Random 32+ char hex secret (shared via AWS & GCP Secrets Managers) |
+| `BUDGET_ALERT_EMAIL` | Email for AWS $5 budget alerts |
+| `ENTRA_API_AUDIENCE` | *(Optional)* leave empty when using ID tokens |
+| `ENTRA_API_SCOPE` | *(Optional)* leave empty when using ID tokens |
 
-#### Variables (`Settings -> Secrets and variables -> Actions -> Variables`)
+#### Repository Variables (`Settings -> Secrets and variables -> Actions -> Variables`)
 
-| Variable Name | Default / Example |
+| Variable | Default / Example |
 | --- | --- |
 | `AWS_REGION` | `eu-central-1` |
-| `AZURE_LOCATION` | `westeurope` |
-| `AZURE_TFSTATE_CONTAINER` | `tfstate` |
+| `GCP_REGION` | `europe-west3` |
+| `FIRESTORE_LOCATION` | `eur3` |
 | `GA4_MEASUREMENT_ID` | `G-XXXXXXXXXX` |
+| `GCP_ENABLE_BUDGET_ALERT` | `false` *(or `true` with `GCP_BILLING_ACCOUNT_ID`)* |
+| `GCP_BILLING_ACCOUNT_ID` | *(Optional)* `XXXXXX-XXXXXX-XXXXXX` |
 
-### CI/CD Workflow Execution
+### Deploy & Teardown
 
-1. **Pull Request -> `main`:** `.github/workflows/pr-checks.yml` runs `pytest`, builds the React SPA, packages the Lambda archives, and executes `terraform plan` against both Azure and AWS using OIDC.
-2. **Merge / Push -> `main`:** `.github/workflows/deploy.yml` runs tests, applies `infra/azure`, passes the generated Static Web App URL into `infra/aws` CORS configuration and applies `infra/aws`, builds the SPA with the live AWS API Gateway URL + Entra ID + GA4 Measurement ID, retrieves the SWA deployment token dynamically via `az staticwebapp secrets list` over OIDC, deploys to Azure Static Web Apps, and runs a smoke test.
-3. **Teardown:** Run **Actions -> Destroy Multi-Cloud Infrastructure** (`.github/workflows/destroy.yml`) and type `DESTROY` (or run `terraform destroy` locally in `infra/aws` and `infra/azure`) after recording your demo video.
-
----
-
-## API Endpoints
-
-| Method | Path | Auth | Description |
-| --- | --- | --- | --- |
-| `GET` | `/api/health` | Public | Returns service status, `storage_backend`, and `auth_enabled` |
-| `GET` | `/api/files` | Bearer JWT (AWS) | Lists files owned by the authenticated user |
-| `POST` | `/api/files` | Bearer JWT / Local | Local-mode direct multipart upload (PDF, PNG, JPG, ≤ 10 MB) |
-| `POST` | `/api/files/presign` | Bearer JWT (AWS) | Creates `PENDING` DynamoDB item and returns presigned S3 `PUT` URL |
-| `GET` | `/api/files/{id}/download-url` | Bearer JWT (AWS) | Returns short-lived presigned S3 `GET` URL (or local path) |
-| `GET` | `/api/files/{id}/download` | Bearer JWT (AWS) | Redirects (`307`) to presigned S3 URL in AWS mode or streams file locally |
+1. **PR Check:** Open a PR against `main` -> [`.github/workflows/pr-checks.yml`](.github/workflows/pr-checks.yml) runs `pytest`, `npm run build`, and `terraform plan` on both AWS and GCP.
+2. **Deploy:** Merge into `main` -> [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) deploys AWS, builds & pushes the Cloud Run container, applies GCP Terraform, syncs the Cloud Run callback URL to AWS Lambda, deploys the SPA to Firebase Hosting, and runs smoke tests.
+3. **Teardown:** After demo recording, run **Actions -> Destroy Multi-Cloud Infrastructure** ([`.github/workflows/destroy.yml`](.github/workflows/destroy.yml)) with `DESTROY`.
 
 ---
 
 ## Cost Estimate & Actual Cost
 
-All selected services scale to zero or stay inside Free Tiers (well under the **$30** limit and **$5** budget alert):
-
-| Service | Pricing Tier | Expected Cost (Term Project Demo) |
+| Service | Tier | Estimated Cost (Term Project) |
 | --- | --- | --- |
-| **Azure Static Web Apps** | Free Tier (`100 GB` bandwidth/mo) | **$0.00** |
-| **Microsoft Entra ID** | Workforce / Free tier (< 50k MAU) | **$0.00** |
-| **AWS API Gateway (HTTP API v2)** | Free Tier (`1M` calls/mo for 12 mo) / `$1.00/M` | **$0.00** |
-| **AWS Lambda (`api` + `processor`)** | Always Free (`1M` reqs & `400k` GB-s/mo) | **$0.00** |
-| **Amazon S3 (Uploads + TF State)** | Free Tier (`5 GB` / `20k GET` / `2k PUT`) | **$0.00 – $0.05** |
-| **Amazon DynamoDB** | Always Free (`25 GB`, `25 WCU/RCU`) | **$0.00** |
+| **GCP Firebase Hosting** | Spark / Free Tier (`10 GB`, `360 MB/day`) | **$0.00** |
+| **GCP Cloud Run** | Always Free (`2M` reqs, `360k` vCPU-s, `min=0`) | **$0.00** |
+| **GCP Cloud Firestore** | Always Free (`1 GB`, `50k` reads/day, `20k` writes/day) | **$0.00** |
+| **GCP Artifact Registry** | First `0.5 GB` free (cleanup keeps last 3 images) | **$0.00 – $0.05** |
+| **GCP Secret Manager** | Always Free (`6` active secret versions, `10k` accesses/mo) | **$0.00** |
+| **AWS S3 + Lambda** | Free Tier (`5 GB` S3, `1M` Lambda reqs) | **$0.00 – $0.05** |
 | **AWS Secrets Manager** | 1 secret (`$0.40/mo` prorated by hours active) | **$0.01 – $0.40** |
-| **Google Analytics 4** | Free | **$0.00** |
+| **Microsoft Entra ID + GA4** | Free | **$0.00** |
 | **Estimated Total** | | **< $0.50 / month** |
 
 ### Actual Cost Screenshot
 
-> `[Add screenshot of AWS Cost Explorer / Budgets and Azure Cost Management showing actual spend after deployment and before teardown]`
+> `[Add screenshot of AWS Cost Explorer / Budgets and Google Cloud Billing showing actual spend before teardown]`
 
 ---
 
 ## Author & Contribution
 
-- **Solo Project — Ali Fuat:** Designed and implemented the full-stack application (React + TypeScript + MSAL + GA4 frontend, FastAPI + Mangum + Entra JWT backend, S3-triggered file processor Lambda), authored the AWS and Azure Terraform modules, configured GitHub Actions OIDC CI/CD pipelines, and verified end-to-end deployment and teardown.
-# study-drop
+- **Solo Project — Ali Fuat Akyemiş:** Implemented the CloudFrame React/MSAL/GA4 frontend, FastAPI Cloud Run backend, Pillow S3-event Lambda thumbnailer, AWS & GCP Terraform stacks, GitHub Actions OIDC CI/CD workflows, and automated test suite.
