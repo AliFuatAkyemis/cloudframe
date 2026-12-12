@@ -49,9 +49,6 @@ jobs:
     name: Deploy Google Cloud Firestore & Firebase Hosting Site
     needs: app-checks
     runs-on: ubuntu-latest
-    outputs:
-      firebase_site_id: ${{ steps.tf_out.outputs.firebase_site_id }}
-      firebase_hosting_url: ${{ steps.tf_out.outputs.firebase_hosting_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -87,13 +84,6 @@ jobs:
             -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
           terraform apply -auto-approve
 
-      - name: Read GCP Terraform Outputs
-        id: tf_out
-        working-directory: infra/gcp
-        run: |
-          echo "firebase_site_id=$(terraform output -raw firebase_site_id)" >> "$GITHUB_OUTPUT"
-          echo "firebase_hosting_url=$(terraform output -raw firebase_hosting_url)" >> "$GITHUB_OUTPUT"
-
   deploy-aws:
     name: Deploy AWS API Gateway, Lambdas, S3 & Secrets Manager
     needs: deploy-gcp
@@ -127,7 +117,6 @@ jobs:
       - name: Terraform Apply (AWS)
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
-          TF_VAR_cors_allowed_origins: '["http://localhost:5173","${{ needs.deploy-gcp.outputs.firebase_hosting_url }}","https://${{ needs.deploy-gcp.outputs.firebase_site_id }}.firebaseapp.com"]'
           TF_VAR_entra_tenant_id: ${{ secrets.ENTRA_TENANT_ID }}
           TF_VAR_entra_client_id: ${{ secrets.ENTRA_CLIENT_ID }}
           TF_VAR_entra_api_audience: ${{ secrets.ENTRA_API_AUDIENCE || '' }}
@@ -138,6 +127,14 @@ jobs:
             -backend-config="bucket=${{ secrets.AWS_TFSTATE_BUCKET }}" \
             -backend-config="key=cloudframe-gcp.tfstate" \
             -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
+          FIREBASE_SITE_ID=$(terraform -chdir=infra/gcp output -raw firebase_site_id)
+          FIREBASE_HOSTING_URL=$(terraform -chdir=infra/gcp output -raw firebase_hosting_url)
+          if [[ -z "$FIREBASE_SITE_ID" || -z "$FIREBASE_HOSTING_URL" ]]; then
+            echo "Failed to read Firebase Hosting outputs from GCP remote state." >&2
+            exit 1
+          fi
+          export TF_VAR_cors_allowed_origins="[\"http://localhost:5173\",\"${FIREBASE_HOSTING_URL}\",\"https://${FIREBASE_SITE_ID}.firebaseapp.com\"]"
+
           SA_KEY_B64=$(terraform -chdir=infra/gcp output -raw firestore_sa_key_b64)
           if [[ -z "$SA_KEY_B64" ]]; then
             echo "Failed to read firestore_sa_key_b64 from GCP remote state." >&2
@@ -187,13 +184,15 @@ jobs:
 
       - name: Configure Firebase Hosting Site Target
         env:
-          FIREBASE_SITE_ID: ${{ needs.deploy-gcp.outputs.firebase_site_id }}
+          FIREBASE_SITE_ID: ${{ secrets.GCP_PROJECT_ID }}-gallery
         run: |
           python3 -c '
           import json, os, pathlib
+          site = os.environ["FIREBASE_SITE_ID"].strip()
+          assert site, "FIREBASE_SITE_ID is empty"
           p = pathlib.Path("frontend/firebase.json")
           cfg = json.loads(p.read_text())
-          cfg["hosting"]["site"] = os.environ["FIREBASE_SITE_ID"]
+          cfg["hosting"]["site"] = site
           p.write_text(json.dumps(cfg, indent=2) + "\n")
           '
 
@@ -216,7 +215,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify AWS API Health & Firebase Hosting
+        env:
+          API_BASE_URL: ${{ needs.deploy-aws.outputs.api_base_url }}
+          FIREBASE_HOSTING_URL: https://${{ secrets.GCP_PROJECT_ID }}-gallery.web.app
         run: |
-          curl -fsSL "${{ needs.deploy-aws.outputs.api_base_url }}/api/health"
+          set -euo pipefail
+          curl -fsSL "${API_BASE_URL}/api/health"
           echo ""
-          curl -fsSI "${{ needs.deploy-gcp.outputs.firebase_hosting_url }}" | head -n 5
+          curl -fsSL -D - -o /dev/null -H "Origin: ${FIREBASE_HOSTING_URL}" "${API_BASE_URL}/api/health" | grep -i "access-control-allow-origin"
+          curl -fsSI "${FIREBASE_HOSTING_URL}" | head -n 5
