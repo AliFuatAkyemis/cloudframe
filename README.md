@@ -114,7 +114,7 @@ cloudframe/
 │   │   └── utils/               # format.ts + analytics.ts (GA4)
 │   └── .env.example
 ├── infra/
-│   ├── aws/                     # API Gateway, Lambdas, S3, Secrets Manager, $5 AWS Budget
+│   ├── aws/                     # API Gateway, Lambdas, S3, Secrets Manager
 │   └── gcp/                     # Firestore Native, Firebase Hosting Site, Cross-cloud Service Account
 ├── scripts/
 │   ├── bootstrap-cloud.sh       # One-time AWS & GCP OIDC bootstrap CLI reference
@@ -161,7 +161,7 @@ The following foundational resources are created once outside Terraform because 
 3. **Firebase Project (Spark Free Plan):** Created once in the Firebase Console so Terraform can enable APIs, provision Firestore Native, and attach the Firebase Hosting site without attaching a GCP billing card.
 4. **Microsoft Entra ID SPA App Registration (`CloudFrame Web`):** Provides the OAuth 2.0 / OIDC Client ID and authorized SPA redirect URIs (`http://localhost:5173`, `https://<gcp-project-id>-gallery.web.app`, `https://<gcp-project-id>-gallery.firebaseapp.com`).
 5. **Google Analytics 4 Web Stream:** Provides the `G-XXXXXXXXXX` Measurement ID injected into the frontend build.
-6. **AWS $5 Monthly Cost Guard Budget:** Configured in AWS Budgets prior to provisioning cloud resources (supplemented by Terraform's `aws_budgets_budget.monthly_cost_guard`).
+6. **AWS $5 Monthly Cost Guard Budget:** Configured in AWS Budgets prior to provisioning cloud resources.
 
 Reference bootstrap commands are documented in [`scripts/bootstrap-cloud.sh`](scripts/bootstrap-cloud.sh).
 
@@ -214,7 +214,7 @@ CloudFrame is engineered to scale to zero across every compute, storage, databas
 | **Microsoft Entra ID & GA4** | Free tier | **$0.00** |
 | **Estimated Total** | | **< $0.50 / month** |
 
-> **Budget & Spend Controls:** AWS is guarded by a `$5.00` monthly cost alert (`aws_budgets_budget.monthly_cost_guard` + account-level guard). The GCP/Firebase project runs on the **Spark Free Plan** with no billing account attached, enforcing a hard `$0.00` spend cap without requiring a separate GCP Billing Budget.
+> **Budget & Spend Controls:** AWS is guarded by a `$5.00` monthly cost alert (configured at the account level before provisioning resources). The GCP/Firebase project runs on the **Spark Free Plan** with no billing account attached, enforcing a hard `$0.00` spend cap without requiring a separate GCP Billing Budget.
 
 ### Observed Usage & Cost
 
