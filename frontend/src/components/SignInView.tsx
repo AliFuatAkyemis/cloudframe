@@ -39,27 +39,27 @@ export function SignInView({ onSignIn, isSigningIn, error }: SignInViewProps) {
 
           <ul className="signin-features">
             <li className="signin-feature-item">
-              <span className="signin-feature-icon">
+              <div className="signin-feature-icon" aria-hidden="true">
                 <CloudIcon size={17} />
-              </span>
+              </div>
               <div>
                 <strong>AWS S3 + Lambda</strong>
                 <span>Direct presigned uploads &amp; 480px Pillow thumbnails</span>
               </div>
             </li>
             <li className="signin-feature-item">
-              <span className="signin-feature-icon">
+              <div className="signin-feature-icon" aria-hidden="true">
                 <DatabaseIcon size={17} />
-              </span>
+              </div>
               <div>
                 <strong>Google Cloud Firestore</strong>
                 <span>Real-time cross-cloud album &amp; metadata sync</span>
               </div>
             </li>
             <li className="signin-feature-item">
-              <span className="signin-feature-icon">
+              <div className="signin-feature-icon" aria-hidden="true">
                 <ShieldCheckIcon size={17} />
-              </span>
+              </div>
               <div>
                 <strong>Microsoft Entra ID</strong>
                 <span>RS256 JWT verification &amp; private object isolation</span>
