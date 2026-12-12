@@ -31,8 +31,13 @@ export function App() {
   const msal = isEntraConfigured ? useMsal() : null;
   const activeAccount =
     msal?.instance.getActiveAccount() ?? msal?.accounts[0] ?? null;
+  const accountId = activeAccount?.homeAccountId ?? null;
+  const activeAccountRef = useRef(activeAccount);
+  activeAccountRef.current = activeAccount;
 
-  const [mode, setMode] = useState<'local' | 'cloud'>('local');
+  const [mode, setMode] = useState<'local' | 'cloud'>(
+    isEntraConfigured ? 'cloud' : 'local',
+  );
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -52,14 +57,15 @@ export function App() {
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
-  const isAuthenticated = !isEntraConfigured || Boolean(activeAccount);
+  const fetchSeqRef = useRef<number>(0);
+  const isAuthenticated = !isEntraConfigured || Boolean(accountId);
 
   const getToken = useCallback(async (): Promise<string | null> => {
     if (!isEntraConfigured) {
       return null;
     }
-    return acquireAuthToken(activeAccount);
-  }, [activeAccount]);
+    return acquireAuthToken(activeAccountRef.current);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -81,21 +87,30 @@ export function App() {
     if (!isAuthenticated) {
       return;
     }
+    const reqId = ++fetchSeqRef.current;
     setIsLoading(true);
     setLoadError(null);
     try {
       const token = await getToken();
       const data = await listPhotos(selectedAlbum, token);
+      if (reqId !== fetchSeqRef.current) {
+        return;
+      }
       setPhotos(data.photos);
       setTotal(data.total);
     } catch (error) {
+      if (reqId !== fetchSeqRef.current) {
+        return;
+      }
       const message =
         error instanceof Error ? error.message : 'Could not fetch photos.';
       setLoadError(message);
     } finally {
-      setIsLoading(false);
+      if (reqId === fetchSeqRef.current) {
+        setIsLoading(false);
+      }
     }
-  }, [getToken, isAuthenticated, selectedAlbum]);
+  }, [accountId, getToken, isAuthenticated, selectedAlbum]);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -116,12 +131,16 @@ export function App() {
       if (attempt >= 8) {
         return;
       }
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+      }
       pollTimerRef.current = window.setTimeout(async () => {
         try {
           const token = await getToken();
           const data = await listPhotos(selectedAlbum, token);
           setPhotos(data.photos);
           setTotal(data.total);
+          setLoadError(null);
           const item = data.photos.find((p) => p.id === photoId);
           if (item && item.status === 'PROCESSING') {
             pollUntilProcessed(photoId, attempt + 1);

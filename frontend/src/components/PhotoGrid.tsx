@@ -42,7 +42,7 @@ export function PhotoGrid({
     );
   }
 
-  if (loadError) {
+  if (loadError && photos.length === 0) {
     return (
       <section className="card state-box">
         <p className="state-title">Unable to load gallery</p>
@@ -66,7 +66,16 @@ export function PhotoGrid({
   }
 
   return (
-    <section className="photo-grid" aria-label="Photo gallery">
+    <>
+      {loadError && (
+        <div className="feedback-banner feedback-banner--error" role="status">
+          <span>Unable to refresh gallery: {loadError}</span>
+          <button type="button" className="btn-secondary btn-compact" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
+      <section className="photo-grid" aria-label="Photo gallery">
       {photos.map((photo) => {
         const thumbSrc = resolveApiMediaUrl(photo.thumbnail_url);
         const isReady = photo.status.toUpperCase() === 'READY';
@@ -126,6 +135,7 @@ export function PhotoGrid({
           </article>
         );
       })}
-    </section>
+      </section>
+    </>
   );
 }
