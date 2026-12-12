@@ -1,3 +1,13 @@
+import {
+  AlertCircleIcon,
+  CloudFrameLogo,
+  CloudIcon,
+  DatabaseIcon,
+  MicrosoftIcon,
+  ShieldCheckIcon,
+  SpinnerIcon,
+} from './Icons';
+
 interface SignInViewProps {
   onSignIn: () => void;
   isSigningIn: boolean;
@@ -7,50 +17,99 @@ interface SignInViewProps {
 export function SignInView({ onSignIn, isSigningIn, error }: SignInViewProps) {
   return (
     <div className="signin-shell">
-      <div className="card signin-card">
-        <div className="signin-brand">
-          <div className="brand-mark" aria-hidden="true">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <circle cx="8.5" cy="8.5" r="1.5" />
-              <polyline points="21 15 16 10 5 21" />
-            </svg>
-          </div>
-          <div>
-            <h1 className="brand-name">CloudFrame</h1>
-            <p className="brand-subtitle">Multi-cloud photo gallery</p>
-          </div>
-        </div>
+      <div className="card signin-split">
+        <aside className="signin-showcase">
+          <div className="signin-showcase-top">
+            <div className="signin-brand-row">
+              <CloudFrameLogo size={40} />
+              <div>
+                <span className="signin-brand-eyebrow">CLOUDFRAME STUDIO</span>
+                <h1 className="signin-showcase-brand">CloudFrame</h1>
+              </div>
+            </div>
 
-        <p className="signin-description">
-          Sign in with your Microsoft Entra ID account to upload photos to AWS S3,
-          trigger serverless Lambda thumbnail processing, and manage albums in Google
-          Cloud Firestore.
-        </p>
-
-        {error && (
-          <div className="feedback-banner feedback-banner--error" role="alert">
-            <span>{error}</span>
+            <h2 className="signin-headline">
+              Your photos, engineered across two clouds.
+            </h2>
+            <p className="signin-lead">
+              A private, event-driven photo gallery combining AWS serverless storage and
+              processing with Google Cloud Firestore and Firebase Hosting.
+            </p>
           </div>
-        )}
 
-        <button
-          type="button"
-          className="btn-primary signin-button"
-          onClick={onSignIn}
-          disabled={isSigningIn}
-        >
-          {isSigningIn ? 'Signing in...' : 'Sign in with Microsoft'}
-        </button>
+          <ul className="signin-features">
+            <li className="signin-feature-item">
+              <span className="signin-feature-icon">
+                <CloudIcon size={17} />
+              </span>
+              <div>
+                <strong>AWS S3 + Lambda</strong>
+                <span>Direct presigned uploads &amp; 480px Pillow thumbnails</span>
+              </div>
+            </li>
+            <li className="signin-feature-item">
+              <span className="signin-feature-icon">
+                <DatabaseIcon size={17} />
+              </span>
+              <div>
+                <strong>Google Cloud Firestore</strong>
+                <span>Real-time cross-cloud album &amp; metadata sync</span>
+              </div>
+            </li>
+            <li className="signin-feature-item">
+              <span className="signin-feature-icon">
+                <ShieldCheckIcon size={17} />
+              </span>
+              <div>
+                <strong>Microsoft Entra ID</strong>
+                <span>RS256 JWT verification &amp; private object isolation</span>
+              </div>
+            </li>
+          </ul>
+        </aside>
+
+        <section className="signin-panel">
+          <div className="signin-panel-header">
+            <span className="signin-badge">Workspace Access</span>
+            <h2 className="signin-panel-title">Sign in to your gallery</h2>
+            <p className="signin-description">
+              Authenticate with your Microsoft account to upload, filter, inspect, and
+              manage your private photo library.
+            </p>
+          </div>
+
+          {error && (
+            <div className="feedback-banner feedback-banner--error" role="alert">
+              <span className="feedback-banner-content">
+                <AlertCircleIcon size={16} />
+                <span>{error}</span>
+              </span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="btn-microsoft signin-button"
+            onClick={onSignIn}
+            disabled={isSigningIn}
+          >
+            {isSigningIn ? (
+              <>
+                <SpinnerIcon size={16} />
+                <span>Connecting to Microsoft...</span>
+              </>
+            ) : (
+              <>
+                <MicrosoftIcon size={18} />
+                <span>Continue with Microsoft</span>
+              </>
+            )}
+          </button>
+
+          <p className="signin-footnote">
+            Protected by Microsoft Entra ID OAuth 2.0 &amp; AWS Secrets Manager.
+          </p>
+        </section>
       </div>
     </div>
   );

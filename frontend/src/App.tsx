@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMsal } from '@azure/msal-react';
 import './App.css';
 import {
@@ -7,6 +7,17 @@ import {
   loginRequest,
 } from './auth/msalConfig';
 import { Header } from './components/Header';
+import {
+  AlbumIcon,
+  AlertCircleIcon,
+  CheckCircleIcon,
+  CloseIcon,
+  CloudIcon,
+  DatabaseIcon,
+  RefreshIcon,
+  SearchIcon,
+  ZapIcon,
+} from './components/Icons';
 import { LightboxModal } from './components/LightboxModal';
 import { PhotoGrid } from './components/PhotoGrid';
 import { SignInView } from './components/SignInView';
@@ -42,6 +53,7 @@ export function App() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [selectedAlbum, setSelectedAlbum] = useState<string>('All');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -152,6 +164,19 @@ export function App() {
     },
     [getToken, selectedAlbum],
   );
+
+  const visiblePhotos = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) {
+      return photos;
+    }
+    return photos.filter(
+      (photo) =>
+        photo.title.toLowerCase().includes(q) ||
+        photo.original_name.toLowerCase().includes(q) ||
+        photo.album.toLowerCase().includes(q),
+    );
+  }, [photos, searchQuery]);
 
   const handleSignIn = async () => {
     if (!msal) {
@@ -279,6 +304,7 @@ export function App() {
       <Header
         onUploadClick={() => setIsUploadOpen(true)}
         isEntraMode={isEntraConfigured}
+        mode={mode}
         userName={activeAccount?.name ?? activeAccount?.username ?? null}
         userEmail={activeAccount?.username ?? null}
         onSignOut={
@@ -291,40 +317,93 @@ export function App() {
       />
 
       <main className="main-content">
-        <section className="summary-strip" aria-label="Gallery summary and album filter">
-          <div className="summary-metric">
-            <span className="summary-label">Photos</span>
-            <span className="summary-value">{total}</span>
-            <span className="summary-stack-tag">
-              {mode === 'cloud'
-                ? 'AWS API Gateway + Lambda + S3 · GCP Firestore + Firebase Hosting'
-                : 'Local SQLite + Pillow'}
-            </span>
+        <section className="gallery-toolbar" aria-label="Gallery summary and controls">
+          <div className="toolbar-top">
+            <div className="gallery-heading-group">
+              <div className="gallery-title-row">
+                <h2 className="gallery-title">
+                  {selectedAlbum === 'All' ? 'All Photos' : `${selectedAlbum} Album`}
+                </h2>
+                <span className="count-badge">{total}</span>
+              </div>
+              <div className="stack-chips">
+                {mode === 'cloud' ? (
+                  <>
+                    <span className="stack-chip">
+                      <CloudIcon size={12} />
+                      <span>AWS S3</span>
+                    </span>
+                    <span className="stack-chip">
+                      <ZapIcon size={12} />
+                      <span>Lambda Thumbnails</span>
+                    </span>
+                    <span className="stack-chip">
+                      <DatabaseIcon size={12} />
+                      <span>GCP Firestore</span>
+                    </span>
+                  </>
+                ) : (
+                  <span className="stack-chip">
+                    <DatabaseIcon size={12} />
+                    <span>Local SQLite + Pillow</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="toolbar-controls">
+              <div className="search-field">
+                <SearchIcon size={14} className="search-field-icon" />
+                <input
+                  type="search"
+                  className="search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search title or filename..."
+                  aria-label="Search photos"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="search-clear-btn"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                  >
+                    <CloseIcon size={13} />
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                onClick={() => {
+                  void fetchPhotos();
+                }}
+                disabled={isLoading}
+              >
+                <RefreshIcon size={14} className={isLoading ? 'cf-spin' : ''} />
+                <span>Refresh</span>
+              </button>
+            </div>
           </div>
 
-          <div className="album-bar">
+          <div className="album-bar" role="tablist" aria-label="Filter by album">
             {['All', ...ALBUMS].map((albumName) => (
               <button
                 key={albumName}
                 type="button"
+                role="tab"
+                aria-selected={selectedAlbum === albumName}
                 className={`album-pill ${
                   selectedAlbum === albumName ? 'album-pill--active' : ''
                 }`}
                 onClick={() => setSelectedAlbum(albumName)}
               >
-                {albumName}
+                <AlbumIcon album={albumName} size={13} />
+                <span>{albumName}</span>
               </button>
             ))}
-            <button
-              type="button"
-              className="btn-secondary btn-compact"
-              onClick={() => {
-                void fetchPhotos();
-              }}
-              disabled={isLoading}
-            >
-              Refresh
-            </button>
           </div>
         </section>
 
@@ -337,23 +416,32 @@ export function App() {
             }`}
             role="status"
           >
-            <span>{feedback.message}</span>
+            <span className="feedback-banner-content">
+              {feedback.type === 'success' ? (
+                <CheckCircleIcon size={16} />
+              ) : (
+                <AlertCircleIcon size={16} />
+              )}
+              <span>{feedback.message}</span>
+            </span>
             <button
               type="button"
               className="feedback-dismiss"
               onClick={() => setFeedback(null)}
               aria-label="Dismiss notification"
             >
-              &times;
+              <CloseIcon size={14} />
             </button>
           </div>
         )}
 
         <PhotoGrid
-          photos={photos}
+          photos={visiblePhotos}
           isLoading={isLoading}
           loadError={loadError}
           deletingId={deletingId}
+          hasSearchFilter={Boolean(searchQuery.trim())}
+          onUploadClick={() => setIsUploadOpen(true)}
           onRetry={() => {
             void fetchPhotos();
           }}

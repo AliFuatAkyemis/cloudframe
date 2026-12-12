@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent, FormEvent } from 'react';
 import { ACCEPT_ATTRIBUTE, ALBUMS, formatFileSize, validatePhotoFile } from '../utils/format';
+import {
+  AlertCircleIcon,
+  CloseIcon,
+  ImagePlusIcon,
+  SpinnerIcon,
+  UploadCloudIcon,
+} from './Icons';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -48,6 +55,19 @@ export function UploadModal({
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isUploading) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isUploading, onClose]);
+
   if (!isOpen) {
     return null;
   }
@@ -94,19 +114,39 @@ export function UploadModal({
     await onUpload(selectedFile, title.trim(), album);
   };
 
+  const extBadge = selectedFile?.name.split('.').pop()?.toUpperCase() ?? 'IMG';
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Upload photo">
-      <div className="card modal-card">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Upload photo"
+      onClick={() => {
+        if (!isUploading) onClose();
+      }}
+    >
+      <div className="card modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="card-title">Upload Photo</h2>
+          <div className="modal-title-group">
+            <span className="modal-icon-badge" aria-hidden="true">
+              <UploadCloudIcon size={17} />
+            </span>
+            <div>
+              <h2 className="card-title">Upload Photo</h2>
+              <p className="modal-subtitle">
+                Direct presigned upload to AWS S3 with automatic thumbnailing
+              </p>
+            </div>
+          </div>
           <button
             type="button"
-            className="feedback-dismiss"
+            className="btn-modal-close"
             onClick={onClose}
             disabled={isUploading}
             aria-label="Close modal"
           >
-            &times;
+            <CloseIcon size={16} />
           </button>
         </div>
 
@@ -120,7 +160,9 @@ export function UploadModal({
           />
 
           <div
-            className={`drop-area ${isDragOver ? 'drop-area--active' : ''}`}
+            className={`drop-area ${isDragOver ? 'drop-area--active' : ''} ${
+              selectedFile ? 'drop-area--filled' : ''
+            }`}
             onDragOver={(e) => {
               e.preventDefault();
               if (!isUploading) setIsDragOver(true);
@@ -139,18 +181,24 @@ export function UploadModal({
                 <img src={previewUrl} alt="Selected preview" className="preview-img" />
                 <div className="preview-meta">
                   <span className="preview-name">{selectedFile.name}</span>
-                  <span className="preview-size">
-                    {formatFileSize(selectedFile.size)} &middot; Click to replace
-                  </span>
+                  <div className="preview-badges">
+                    <span className="preview-ext-badge">{extBadge}</span>
+                    <span className="preview-size">
+                      {formatFileSize(selectedFile.size)} &middot; Click to replace
+                    </span>
+                  </div>
                 </div>
               </div>
             ) : (
               <div className="drop-empty">
+                <div className="drop-emblem" aria-hidden="true">
+                  <ImagePlusIcon size={24} />
+                </div>
                 <p className="upload-zone-title">
-                  Drag and drop a photo here, or click to browse
+                  Drag and drop a photo here, or <span>browse files</span>
                 </p>
                 <p className="upload-zone-hint">
-                  JPG, PNG, WEBP &middot; Max 10 MB
+                  Supports JPG, PNG, and WEBP up to 10 MB
                 </p>
               </div>
             )}
@@ -158,7 +206,10 @@ export function UploadModal({
 
           {error && (
             <div className="feedback-banner feedback-banner--error" role="alert">
-              <span>{error}</span>
+              <span className="feedback-banner-content">
+                <AlertCircleIcon size={16} />
+                <span>{error}</span>
+              </span>
             </div>
           )}
 
@@ -219,7 +270,17 @@ export function UploadModal({
               className="btn-primary"
               disabled={!selectedFile || isUploading}
             >
-              {isUploading ? 'Uploading...' : 'Upload to Gallery'}
+              {isUploading ? (
+                <>
+                  <SpinnerIcon size={15} />
+                  <span>Uploading...</span>
+                </>
+              ) : (
+                <>
+                  <UploadCloudIcon size={16} />
+                  <span>Upload to Gallery</span>
+                </>
+              )}
             </button>
           </div>
         </form>

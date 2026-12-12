@@ -1,6 +1,17 @@
 import { resolveApiMediaUrl } from '../services/photoService';
 import type { PhotoItem } from '../types/photo';
-import { formatFileSize } from '../utils/format';
+import { formatFileSize, formatUploadDate } from '../utils/format';
+import {
+  AlbumIcon,
+  AlertCircleIcon,
+  CheckCircleIcon,
+  ExpandIcon,
+  ImagePlusIcon,
+  RefreshIcon,
+  SpinnerIcon,
+  TrashIcon,
+  UploadCloudIcon,
+} from './Icons';
 
 interface PhotoGridProps {
   photos: PhotoItem[];
@@ -10,20 +21,37 @@ interface PhotoGridProps {
   onRetry: () => void;
   onViewPhoto: (photo: PhotoItem) => void;
   onDeletePhoto: (photo: PhotoItem) => void;
+  onUploadClick?: () => void;
+  hasSearchFilter?: boolean;
 }
 
 function StatusPill({ status }: { status: string }) {
   const upper = status.toUpperCase();
-  const cls =
-    upper === 'READY'
-      ? 'status-processed'
-      : upper === 'REJECTED'
-        ? 'status-rejected'
-        : 'status-pending';
-  const label =
-    upper === 'READY' ? 'Ready' : upper === 'REJECTED' ? 'Rejected' : 'Processing';
-  return <span className={`status-badge ${cls}`}>{label}</span>;
+  if (upper === 'READY') {
+    return (
+      <span className="status-badge status-processed">
+        <CheckCircleIcon size={12} />
+        <span>Ready</span>
+      </span>
+    );
+  }
+  if (upper === 'REJECTED') {
+    return (
+      <span className="status-badge status-rejected">
+        <AlertCircleIcon size={12} />
+        <span>Rejected</span>
+      </span>
+    );
+  }
+  return (
+    <span className="status-badge status-pending">
+      <SpinnerIcon size={12} />
+      <span>Processing</span>
+    </span>
+  );
 }
+
+const SKELETON_ITEMS = [0, 1, 2, 3, 4, 5];
 
 export function PhotoGrid({
   photos,
@@ -33,11 +61,21 @@ export function PhotoGrid({
   onRetry,
   onViewPhoto,
   onDeletePhoto,
+  onUploadClick,
+  hasSearchFilter = false,
 }: PhotoGridProps) {
   if (isLoading && photos.length === 0) {
     return (
-      <section className="card state-box">
-        <p className="state-title">Loading your photo gallery...</p>
+      <section className="photo-grid" aria-label="Loading gallery">
+        {SKELETON_ITEMS.map((item) => (
+          <article key={item} className="card photo-card photo-card--skeleton" aria-hidden="true">
+            <div className="skeleton-thumb shimmer" />
+            <div className="photo-card-body">
+              <div className="skeleton-line skeleton-line--lg shimmer" />
+              <div className="skeleton-line skeleton-line--sm shimmer" />
+            </div>
+          </article>
+        ))}
       </section>
     );
   }
@@ -45,10 +83,14 @@ export function PhotoGrid({
   if (loadError && photos.length === 0) {
     return (
       <section className="card state-box">
+        <div className="state-icon-wrap state-icon-wrap--error">
+          <AlertCircleIcon size={24} />
+        </div>
         <p className="state-title">Unable to load gallery</p>
         <p className="state-description">{loadError}</p>
         <button type="button" className="btn-secondary" onClick={onRetry}>
-          Retry
+          <RefreshIcon size={14} />
+          <span>Try Again</span>
         </button>
       </section>
     );
@@ -57,10 +99,23 @@ export function PhotoGrid({
   if (photos.length === 0) {
     return (
       <section className="card state-box">
-        <p className="state-title">No photos in this album yet</p>
-        <p className="state-description">
-          Upload a JPG, PNG, or WEBP photo to trigger serverless thumbnail generation.
+        <div className="state-icon-wrap">
+          <ImagePlusIcon size={24} />
+        </div>
+        <p className="state-title">
+          {hasSearchFilter ? 'No matching photos found' : 'No photos in this album yet'}
         </p>
+        <p className="state-description">
+          {hasSearchFilter
+            ? 'Try adjusting your search query or switching back to another album.'
+            : 'Upload a JPG, PNG, or WEBP photo to trigger serverless S3 & Lambda thumbnail generation.'}
+        </p>
+        {!hasSearchFilter && onUploadClick && (
+          <button type="button" className="btn-primary" onClick={onUploadClick}>
+            <UploadCloudIcon size={16} />
+            <span>Upload First Photo</span>
+          </button>
+        )}
       </section>
     );
   }
@@ -69,72 +124,108 @@ export function PhotoGrid({
     <>
       {loadError && (
         <div className="feedback-banner feedback-banner--error" role="status">
-          <span>Unable to refresh gallery: {loadError}</span>
+          <span className="feedback-banner-content">
+            <AlertCircleIcon size={16} />
+            <span>Unable to refresh gallery: {loadError}</span>
+          </span>
           <button type="button" className="btn-secondary btn-compact" onClick={onRetry}>
-            Retry
+            <RefreshIcon size={13} />
+            <span>Retry</span>
           </button>
         </div>
       )}
+
       <section className="photo-grid" aria-label="Photo gallery">
-      {photos.map((photo) => {
-        const thumbSrc = resolveApiMediaUrl(photo.thumbnail_url);
-        const isReady = photo.status.toUpperCase() === 'READY';
-        const isRejected = photo.status.toUpperCase() === 'REJECTED';
+        {photos.map((photo) => {
+          const thumbSrc = resolveApiMediaUrl(photo.thumbnail_url);
+          const isReady = photo.status.toUpperCase() === 'READY';
+          const isRejected = photo.status.toUpperCase() === 'REJECTED';
 
-        return (
-          <article key={photo.id} className="card photo-card">
-            <button
-              type="button"
-              className="photo-thumb-btn"
-              onClick={() => onViewPhoto(photo)}
-              disabled={!isReady}
-              aria-label={`View ${photo.title}`}
-            >
-              {thumbSrc ? (
-                <img
-                  src={thumbSrc}
-                  alt={photo.title}
-                  className="photo-thumb-img"
-                  loading="lazy"
-                />
-              ) : (
-                <div className="photo-thumb-placeholder">
-                  {isRejected
-                    ? photo.error_reason || 'Invalid image'
-                    : 'Generating thumbnail in AWS Lambda...'}
-                </div>
-              )}
-              <span className="album-chip">{photo.album}</span>
-            </button>
+          return (
+            <article key={photo.id} className="card photo-card">
+              <button
+                type="button"
+                className="photo-thumb-btn"
+                onClick={() => onViewPhoto(photo)}
+                disabled={!isReady}
+                aria-label={`View ${photo.title}`}
+              >
+                {thumbSrc ? (
+                  <img
+                    src={thumbSrc}
+                    alt={photo.title}
+                    className="photo-thumb-img"
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="photo-thumb-placeholder">
+                    {isRejected ? (
+                      <>
+                        <AlertCircleIcon size={22} />
+                        <span>{photo.error_reason || 'Invalid image'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <SpinnerIcon size={22} />
+                        <span>Generating thumbnail in AWS Lambda...</span>
+                      </>
+                    )}
+                  </div>
+                )}
 
-            <div className="photo-card-body">
-              <div className="photo-card-top">
-                <h3 className="photo-title" title={photo.title}>
-                  {photo.title}
-                </h3>
-                <StatusPill status={photo.status} />
-              </div>
-
-              <div className="photo-card-meta">
-                <span>
-                  {photo.width && photo.height
-                    ? `${photo.width}×${photo.height} · `
-                    : ''}
-                  {formatFileSize(photo.size_bytes)}
+                <span className="album-chip">
+                  <AlbumIcon album={photo.album} size={11} />
+                  <span>{photo.album}</span>
                 </span>
-                <button
-                  type="button"
-                  className="btn-text btn-danger-text"
-                  onClick={() => onDeletePhoto(photo)}
-                  disabled={deletingId === photo.id}
-                >
-                  {deletingId === photo.id ? 'Deleting...' : 'Delete'}
-                </button>
+
+                {isReady && (
+                  <span className="photo-hover-pill" aria-hidden="true">
+                    <ExpandIcon size={13} />
+                    <span>Inspect</span>
+                  </span>
+                )}
+              </button>
+
+              <div className="photo-card-body">
+                <div className="photo-card-top">
+                  <h3 className="photo-title" title={photo.title}>
+                    {photo.title}
+                  </h3>
+                  <StatusPill status={photo.status} />
+                </div>
+
+                <div className="photo-card-meta">
+                  <div className="photo-meta-details">
+                    <span>
+                      {photo.width && photo.height
+                        ? `${photo.width}×${photo.height} · `
+                        : ''}
+                      {formatFileSize(photo.size_bytes)}
+                    </span>
+                    <span className="photo-meta-date">
+                      {formatUploadDate(photo.uploaded_at)}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-delete-icon"
+                    onClick={() => onDeletePhoto(photo)}
+                    disabled={deletingId === photo.id}
+                    title={`Delete ${photo.title}`}
+                    aria-label={`Delete ${photo.title}`}
+                  >
+                    {deletingId === photo.id ? (
+                      <SpinnerIcon size={14} />
+                    ) : (
+                      <TrashIcon size={14} />
+                    )}
+                  </button>
+                </div>
               </div>
-            </div>
-          </article>
-        );
-      })}
+            </article>
+          );
+        })}
       </section>
     </>
   );
