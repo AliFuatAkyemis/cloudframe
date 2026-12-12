@@ -78,8 +78,14 @@ class S3PhotoStorage:
     def _get_client(self) -> Any:
         if self._client is None:
             import boto3  # Lazy import so local mode needs no boto3.
+            from botocore.config import Config
 
-            self._client = boto3.client("s3", region_name=self.region_name)
+            self._client = boto3.client(
+                "s3",
+                region_name=self.region_name,
+                endpoint_url=f"https://s3.{self.region_name}.amazonaws.com",
+                config=Config(signature_version="s3v4"),
+            )
         return self._client
 
     def ensure_directories(self) -> None:

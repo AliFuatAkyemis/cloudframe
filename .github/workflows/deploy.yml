@@ -52,7 +52,6 @@ jobs:
     outputs:
       firebase_site_id: ${{ steps.tf_out.outputs.firebase_site_id }}
       firebase_hosting_url: ${{ steps.tf_out.outputs.firebase_hosting_url }}
-      firestore_sa_key_b64: ${{ steps.tf_out.outputs.firestore_sa_key_b64 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -92,11 +91,8 @@ jobs:
         id: tf_out
         working-directory: infra/gcp
         run: |
-          SA_KEY_B64=$(terraform output -raw firestore_sa_key_b64)
-          echo "::add-mask::$SA_KEY_B64"
           echo "firebase_site_id=$(terraform output -raw firebase_site_id)" >> "$GITHUB_OUTPUT"
           echo "firebase_hosting_url=$(terraform output -raw firebase_hosting_url)" >> "$GITHUB_OUTPUT"
-          echo "firestore_sa_key_b64=$SA_KEY_B64" >> "$GITHUB_OUTPUT"
 
   deploy-aws:
     name: Deploy AWS API Gateway, Lambdas, S3 & Secrets Manager
@@ -129,7 +125,6 @@ jobs:
           aws-region: ${{ vars.AWS_REGION || 'eu-central-1' }}
 
       - name: Terraform Apply (AWS)
-        working-directory: infra/aws
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION || 'eu-central-1' }}
           TF_VAR_cors_allowed_origins: '["http://localhost:5173","${{ needs.deploy-gcp.outputs.firebase_hosting_url }}","https://${{ needs.deploy-gcp.outputs.firebase_site_id }}.firebaseapp.com"]'
@@ -137,14 +132,25 @@ jobs:
           TF_VAR_entra_client_id: ${{ secrets.ENTRA_CLIENT_ID }}
           TF_VAR_entra_api_audience: ${{ secrets.ENTRA_API_AUDIENCE || '' }}
           TF_VAR_gcp_project_id: ${{ secrets.GCP_PROJECT_ID }}
-          TF_VAR_gcp_service_account_json_b64: ${{ needs.deploy-gcp.outputs.firestore_sa_key_b64 }}
           TF_VAR_budget_alert_email: ${{ secrets.BUDGET_ALERT_EMAIL || '' }}
         run: |
-          terraform init \
+          terraform -chdir=infra/gcp init -input=false \
+            -backend-config="bucket=${{ secrets.AWS_TFSTATE_BUCKET }}" \
+            -backend-config="key=cloudframe-gcp.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
+          SA_KEY_B64=$(terraform -chdir=infra/gcp output -raw firestore_sa_key_b64)
+          if [[ -z "$SA_KEY_B64" ]]; then
+            echo "Failed to read firestore_sa_key_b64 from GCP remote state." >&2
+            exit 1
+          fi
+          echo "::add-mask::$SA_KEY_B64"
+          export TF_VAR_gcp_service_account_json_b64="$SA_KEY_B64"
+
+          terraform -chdir=infra/aws init -input=false \
             -backend-config="bucket=${{ secrets.AWS_TFSTATE_BUCKET }}" \
             -backend-config="key=cloudframe-aws.tfstate" \
             -backend-config="region=${{ vars.AWS_REGION || 'eu-central-1' }}"
-          terraform apply -auto-approve
+          terraform -chdir=infra/aws apply -auto-approve
 
       - name: Read AWS Terraform Outputs
         id: tf_out

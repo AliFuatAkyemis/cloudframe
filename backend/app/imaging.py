@@ -6,8 +6,6 @@ import hashlib
 import io
 from dataclasses import dataclass
 
-from PIL import Image, ImageOps, UnidentifiedImageError
-
 SUPPORTED_PIL_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 
@@ -33,6 +31,8 @@ def validate_and_process_image(
     """Validate image bytes with Pillow, normalize orientation, and build a JPEG thumbnail."""
     if not data:
         raise InvalidImageError("Uploaded image is empty.")
+
+    from PIL import Image, ImageOps, UnidentifiedImageError
 
     sha256_hex = hashlib.sha256(data).hexdigest()
 

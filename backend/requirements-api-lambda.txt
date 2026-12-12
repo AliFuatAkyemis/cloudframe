@@ -1,3 +1,4 @@
 fastapi>=0.115.0
 mangum>=0.19.0
+python-multipart>=0.0.12
 PyJWT[crypto]>=2.9.0
