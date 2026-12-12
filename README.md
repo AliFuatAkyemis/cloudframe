@@ -6,9 +6,8 @@ Users authenticate with Microsoft Entra ID, request short-lived **Amazon S3** pr
 
 ---
 
-## Live Application & Walkthrough
+## Walkthrough
 
-- **Production Web App:** https://cloudframe-gallery-gallery.web.app
 - **Walkthrough Video:** `[Add Walkthrough Video Link]`
 
 ---
@@ -160,7 +159,7 @@ The following foundational resources are created once outside Terraform because 
 1. **Terraform Remote State S3 Bucket (`cloudframe-tfstate-<account-id>`):** Stores encrypted remote state for both `infra/aws` and `infra/gcp` (`use_lockfile = true`). Cannot be managed by the stacks that store their state inside it.
 2. **OIDC Trust Identities (`AWS IAM OIDC Provider + Role` & `GCP Workload Identity Pool/Provider + Deploy Service Account`):** Grants GitHub Actions passwordless deployment access before Terraform runs.
 3. **Firebase Project (Spark Free Plan):** Created once in the Firebase Console so Terraform can enable APIs, provision Firestore Native, and attach the Firebase Hosting site without attaching a GCP billing card.
-4. **Microsoft Entra ID SPA App Registration (`CloudFrame Web`):** Provides the OAuth 2.0 / OIDC Client ID and authorized SPA redirect URIs (`http://localhost:5173`, `https://cloudframe-gallery-gallery.web.app`, `https://cloudframe-gallery-gallery.firebaseapp.com`).
+4. **Microsoft Entra ID SPA App Registration (`CloudFrame Web`):** Provides the OAuth 2.0 / OIDC Client ID and authorized SPA redirect URIs (`http://localhost:5173`, `https://<gcp-project-id>-gallery.web.app`, `https://<gcp-project-id>-gallery.firebaseapp.com`).
 5. **Google Analytics 4 Web Stream:** Provides the `G-XXXXXXXXXX` Measurement ID injected into the frontend build.
 6. **AWS $5 Monthly Cost Guard Budget:** Configured in AWS Budgets prior to provisioning cloud resources (supplemented by Terraform's `aws_budgets_budget.monthly_cost_guard`).
 
