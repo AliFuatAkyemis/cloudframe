@@ -8,7 +8,7 @@ Users authenticate with Microsoft Entra ID, request short-lived **Amazon S3** pr
 
 ## Walkthrough
 
-- **Walkthrough Video:** `[Add Walkthrough Video Link]`
+- **Walkthrough Video:** https://youtu.be/OvM60RdfQ5M
 
 ---
 
