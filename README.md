@@ -26,24 +26,68 @@ Users authenticate with Microsoft Entra ID, request short-lived **Amazon S3** pr
 ## Multi-Cloud Architecture
 
 ```mermaid
-flowchart LR
-    User["Browser (React + MSAL + GA4)"] -->|"HTTPS SPA"| FB["GCP Firebase Hosting"]
-    User -->|"OIDC Sign-In"| Entra["Microsoft Entra ID"]
-    User -->|"gtag Events"| GA4["Google Analytics 4"]
+flowchart TB
+    subgraph Client["Client"]
+        User["Browser (React + TypeScript + MSAL + GA4)"]
+    end
 
-    User -->|"REST + Entra Bearer JWT"| APIGW["AWS API Gateway (HTTP API v2)"]
-    APIGW -->|"Invoke"| APILambda["AWS Lambda: cloudframe-prod-api (FastAPI + Mangum)"]
+    subgraph External["Identity & Analytics"]
+        Entra["Microsoft Entra ID (OIDC / RS256 JWKS)"]
+        GA4["Google Analytics 4 (Custom Events)"]
+    end
 
-    APILambda -->|"GetSecretValue (Entra + GCP SA Key)"| Secrets["AWS Secrets Manager"]
-    APILambda -->|"Verify RS256 JWKS"| Entra
-    APILambda -->|"Presigned PUT / GET URLs"| S3["Amazon S3 (Private Bucket)"]
-    APILambda -->|"REST v1 CRUD / Query"| FS["Google Cloud Firestore (Native)"]
+    subgraph GCP["Google Cloud / Firebase (Spark Free)"]
+        FB["Firebase Hosting (Global HTTPS CDN)"]
+        FS["Cloud Firestore Native (photos collection)"]
+    end
 
+    subgraph AWS["Amazon Web Services (eu-central-1)"]
+        APIGW["API Gateway (HTTP API v2)"]
+        APILambda["API Lambda (FastAPI + Mangum)"]
+        S3["Private S3 Bucket (originals/ & thumbnails/)"]
+        ThumbLambda["Thumbnailer Lambda (Pillow S3 Trigger)"]
+        Secrets["AWS Secrets Manager (runtime-secrets)"]
+    end
+
+    User -->|"HTTPS SPA"| FB
+    User -->|"OIDC Sign-In"| Entra
+    User -->|"gtag custom events"| GA4
+    User -->|"REST + Bearer JWT"| APIGW
     User -->|"Direct Presigned PUT / GET"| S3
-    S3 -->|"s3:ObjectCreated:* (originals/)"| ThumbLambda["AWS Lambda: cloudframe-prod-thumbnailer (Pillow)"]
-    ThumbLambda -->|"Write thumbnails/*.jpg"| S3
-    ThumbLambda -->|"GetSecretValue (GCP SA Key)"| Secrets
+
+    APIGW -->|"AWS_PROXY"| APILambda
+    APILambda -->|"Verify RS256 JWKS"| Entra
+    APILambda -->|"GetSecretValue"| Secrets
+    APILambda -->|"Sign SigV4 URLs / Delete"| S3
+    APILambda -->|"REST v1 CRUD & Query"| FS
+
+    S3 -->|"s3:ObjectCreated:* (originals/)"| ThumbLambda
+    ThumbLambda -->|"GetSecretValue"| Secrets
+    ThumbLambda -->|"Write 480px JPEG (thumbnails/)"| S3
     ThumbLambda -->|"REST v1 PATCH (READY / REJECTED)"| FS
+```
+
+### Upload & Thumbnail Processing Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as Browser
+    participant API as AWS API Lambda
+    participant FS as GCP Firestore
+    participant S3 as AWS Private S3
+    participant Thumb as AWS Thumbnailer Lambda
+
+    User->>API: POST /api/photos/presign (Entra Bearer JWT)
+    API->>FS: Create photo document (status = PROCESSING)
+    API-->>User: Short-lived SigV4 Presigned PUT URL (5 min)
+    User->>S3: Direct HTTPS PUT to originals/{id}.{ext}
+    S3-->>Thumb: Trigger s3:ObjectCreated:* event
+    Thumb->>S3: Read original & write 480px JPEG to thumbnails/{id}.jpg
+    Thumb->>FS: REST v1 PATCH (status = READY, dimensions, SHA-256)
+    User->>API: GET /api/photos
+    API->>FS: Query photos by owner_id
+    API-->>User: Photo list with Presigned GET URLs (15 min)
 ```
 
 ### Component Placement
