@@ -261,7 +261,13 @@ CloudFrame is engineered to scale to zero across every compute, storage, databas
 
 ### Observed Usage & Cost
 
-> `[Add screenshot of AWS Cost Explorer / Budgets and Firebase Spark Usage]`
+**AWS Monthly Budget & Actual Spend (`$0.00 / $5.00`):**
+
+![AWS Monthly Budget and Spend](docs/images/aws-cost-budget.png)
+
+**Google Cloud / Firebase Spark Free Plan (`No-cost / $0.00`):**
+
+![Firebase Spark Plan Usage and Quotas](docs/images/gcp-firebase-usage.png)
 
 ---
 
