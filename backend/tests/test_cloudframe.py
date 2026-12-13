@@ -534,6 +534,28 @@ class CrossCloudAWSLambdaToFirestoreTests(unittest.TestCase):
                 "REJECTED",
             )
 
+    def test_presigned_download_content_disposition_is_ascii_safe(self) -> None:
+        mock_s3 = MagicMock()
+        mock_s3.generate_presigned_url.return_value = "https://s3.eu-central-1.amazonaws.com/bucket/originals/1.png?X-Amz-Signature=ok"
+        storage = S3PhotoStorage(
+            bucket_name="cloudframe-prod-media",
+            region_name="eu-central-1",
+            client=mock_s3,
+        )
+
+        url = storage.generate_presigned_get(
+            key="originals/1.png",
+            expires_in=900,
+            download_filename='Ekran Görüntüsü "Şehir" 2026.png',
+            content_type="image/png",
+        )
+        self.assertTrue(url.startswith("https://s3.eu-central-1.amazonaws.com"))
+        params = mock_s3.generate_presigned_url.call_args.kwargs["Params"]
+        disposition = params["ResponseContentDisposition"]
+        self.assertTrue(disposition.isascii())
+        self.assertIn('filename="Ekran Goruntusu _Sehir_ 2026.png"', disposition)
+        self.assertIn("filename*=UTF-8''Ekran%20G%C3%B6r%C3%BCnt%C3%BCs%C3%BC%20%22%C5%9Eehir%22%202026.png", disposition)
+
 
 if __name__ == "__main__":
     unittest.main()

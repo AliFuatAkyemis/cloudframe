@@ -220,18 +220,11 @@ export async function downloadOriginalPhoto(
     throw new Error('Original image URL is not available.');
   }
 
-  if (photo.download_url?.startsWith('http')) {
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = photo.original_name;
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    return;
-  }
-
-  const res = await fetch(url, { headers: authHeaders(token) });
+  const isPresigned = Boolean(photo.download_url?.startsWith('http'));
+  const res = await fetch(
+    url,
+    isPresigned ? undefined : { headers: authHeaders(token) },
+  );
   if (!res.ok) {
     throw new Error('Failed to download original photo.');
   }

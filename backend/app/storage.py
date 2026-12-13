@@ -2,8 +2,22 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any
+
+_UNSAFE_ASCII_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+
+
+def _build_content_disposition(download_filename: str) -> str:
+    """Build an ASCII-safe Content-Disposition header preserving UTF-8 filenames."""
+    normalized = unicodedata.normalize("NFKD", download_filename)
+    ascii_only = normalized.encode("ascii", "ignore").decode("ascii")
+    ascii_name = _UNSAFE_ASCII_FILENAME_RE.sub("_", ascii_only).strip(" .") or "photo"
+    utf8_name = urllib.parse.quote(download_filename, safe="")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}'
 
 
 class LocalPhotoStorage:
@@ -124,9 +138,8 @@ class S3PhotoStorage:
         if content_type:
             params["ResponseContentType"] = content_type
         if download_filename:
-            safe_name = download_filename.replace('"', "")
-            params["ResponseContentDisposition"] = (
-                f'attachment; filename="{safe_name}"'
+            params["ResponseContentDisposition"] = _build_content_disposition(
+                download_filename
             )
         return self._get_client().generate_presigned_url(
             "get_object",
